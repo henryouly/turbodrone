@@ -1,6 +1,6 @@
 # Surveillance Drone Project — Goal & System Specification
 
-> **Related Documents:** [Roadmap](./ROADMAP.md) · [Tech Stack](./TECH_STACK.md)
+> **Related Documents:** [Roadmap](./ROADMAP.md) · [Tech Stack](./TECH_STACK.md) · [Simulation & Testing](./SIMULATION.md)
 > **Based on:** TurboDrone (`x69_lg` reverse-engineered protocol stack)
 
 ## 1. Vision & Objective
@@ -25,7 +25,7 @@ Build an autonomous indoor / small-yard **surveillance drone platform** derived 
 | **Camera Gimbal** | Momentary motorized tilt servo (`byte 7`, `0x08` up / `0x10` down) | Enables vertical scanning during patrol and keeping faces/torsos framed during follow without aggressive altitude changes. |
 | **Positioning** | Downward optical-flow hover only (**no GPS, no LiDAR, no sonar telemetry**) | Patrol cannot rely on GPS waypoints; must use bounded hover-and-scan sweeps (Phase 5) and ArUco visual markers (Phase 10). |
 | **Propulsion & Battery** | Brushed motors, ~6–10 min practical flight time, no battery-percentage telemetry verified | Must enforce a conservative **max flight-time watchdog** (auto-land before battery sag) and keep indoor prop guards on. |
-| **Offline Development** | **Virtual Simulator / Mock Drone** (webcam or MP4 video source + simulated 2D/3D kinematics & virtual camera tilt) | Required so Patrol/Follow state machines, PID loops, ML gRPC, and SolidJS UI can be developed and tested without flying hardware. |
+| **Offline Development** | **Virtual Simulator / Mock Drone** (CPU 2.5D virtual room, MP4/`.mdat` replay, webcam, and wire-level X69 emulator — see [Simulation & Testing](./SIMULATION.md)) | Required so Patrol/Follow state machines, PID loops, ML gRPC, and SolidJS UI can be developed and tested without flying hardware. |
 
 ### Hardware Abstraction
 All hardware I/O lives behind Rust traits (`FlightTransport`, `VideoSource`), keeping the Loiley X69 hardware adapter (`drone-x69`) cleanly decoupled from the virtual simulator (`drone-sim`) and the autonomous flight logic.

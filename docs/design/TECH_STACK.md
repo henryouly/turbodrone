@@ -1,6 +1,6 @@
 # Surveillance Drone Project — Tech Stack & Architecture
 
-> **Related Documents:** [Goal](./GOAL.md) · [Roadmap](./ROADMAP.md)
+> **Related Documents:** [Goal](./GOAL.md) · [Roadmap](./ROADMAP.md) · [Simulation & Testing](./SIMULATION.md)
 
 ## 1. High-Level System Architecture
 
@@ -90,7 +90,7 @@ flowchart LR
 ### Drone Protocol, Control & Persistence
 | Concern | Recommended Crate / Pattern | Why |
 | :--- | :--- | :--- |
-| **Drone UDP Transport** | `tokio::net::UdpSocket` behind a `FlightTransport` trait | Cleanly implements `X69LgTransport` (28-byte wrapped `ca 47 d5 00` packets @ 25 Hz + 1 Hz `D1` keepalive) and `SimulatorTransport` (virtual kinematics). |
+| **Drone UDP Transport** | `tokio::net::UdpSocket` behind a `FlightTransport` trait | Cleanly implements `X69LgTransport` (28-byte wrapped `ca 47 d5 00` packets @ 25 Hz + 1 Hz `D1` keepalive) and `SimulatorTransport` (see [Simulation & Testing](./SIMULATION.md)). |
 | **PID Control & Kinematics** | Custom pure-Rust `pid` module (with derivative low-pass filter, anti-windup, deadzone, slew-rate limiter) | Zero-dependency, deterministic, unit-testable, and supports live hot-reloading of gains from the SolidJS UI. |
 | **Database** | `sqlx` with **SQLite** (WAL mode) | Single-file zero-ops persistence for known people metadata, patrol zones, PID presets, incident logs, alert deliveries, and clip paths. |
 | **External Alerts** | `reqwest` (with `rustls-tls`) | Async HTTP POST for generic JSON webhooks (Discord/Slack/Home Assistant) and Telegram Bot API (`sendPhoto` with incident snapshot). |

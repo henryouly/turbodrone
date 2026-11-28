@@ -1,6 +1,6 @@
 # Surveillance Drone Project — Phased Roadmap & Verification Plan
 
-> **Related Documents:** [Goal](./GOAL.md) · [Tech Stack](./TECH_STACK.md)
+> **Related Documents:** [Goal](./GOAL.md) · [Tech Stack](./TECH_STACK.md) · [Simulation & Testing](./SIMULATION.md)
 
 ## Overview
 
@@ -9,6 +9,7 @@ This roadmap uses **`Phase X`** for major milestones and **`Phase X.Y`** for sma
 ### Verification & Evidence Policy
 - **Sub-phase gate (`Phase X.Y`):** Every sub-phase includes a targeted verification plan (unit/integration tests, protocol probes, or UI checks) that must pass before moving to the next sub-phase.
 - **Milestone E2E gate (`Phase X`):** No major milestone is considered complete until its **End-to-End (E2E) Verification** passes and all **Required Evidence** artifacts are captured under `docs/evidence/phase-X/` (linked in a short `docs/evidence/phase-X/README.md` sign-off note).
+- **Simulation & Test Strategy:** See [SIMULATION.md](./SIMULATION.md) for the 5-layer testing pyramid (`drone-sim` `sim:scene` / `sim:replay` / `sim:webcam`, wire-level `sim-x69-emu`, declarative scenarios, OVMS parity/soak tests, and the physical Loiley X69 safety ladder).
 
 ```mermaid
 flowchart LR
