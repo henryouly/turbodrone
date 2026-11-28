@@ -32,9 +32,9 @@ flowchart LR
 **Milestone Goal:** Establish the `core/`, `server/`, and `web/` structure and ship an end-to-end offline simulator so all control, vision, and UI features can be built and tested without flying hardware.
 
 ### Phase 1.1 — Rust Workspace & Core Flight Traits (`core/`)
-- [ ] Initialize Cargo workspace under `core/` with `crates/drone-core`, `crates/drone-sim`, and `crates/server`.
-- [ ] Define `FlightTransport` and `VideoSource` traits, normalized stick model (`-1.0..+1.0`), speed tiers (`0..2`), and camera tilt state (`0=neutral, 1=down, 2=up`).
-- [ ] Add unit tests for stick scaling, deadzones, and axis clamping.
+- [x] Initialize Cargo workspace under `core/` with `crates/drone-core`, `crates/drone-sim`, and `crates/server`.
+- [x] Define `FlightTransport` and `VideoSource` traits, normalized stick model (`-1.0..+1.0`), speed tiers (`0..2`), and camera tilt state (`0=neutral, 1=down, 2=up`).
+- [x] Add unit tests for stick scaling, deadzones, and axis clamping.
 - **Verification:**
   - Run `cargo test --workspace` and `cargo clippy --workspace -- -D warnings`.
   - Verify edge cases in `drone-core`: NaN/out-of-range stick inputs clamp to `[-1.0, 1.0]`, deadzone zeroes small inputs, speed tiers scale roll/pitch only, and tilt state stays in `{0, 1, 2}`.
