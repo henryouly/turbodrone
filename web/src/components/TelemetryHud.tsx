@@ -94,12 +94,25 @@ export function TelemetryHud(props: TelemetryHudProps) {
                 </div>
               </div>
               <div class="rounded-lg bg-slate-950/70 p-2">
-                <div class="text-slate-400">SPEED / ENC</div>
+                <div class="text-slate-400">SPEED / TIMER</div>
                 <div class="text-slate-100">
-                  {SPEED_LABELS[t().speed_tier]} · {t().encode_ms.toFixed(1)}ms
+                  {SPEED_LABELS[t().speed_tier]} · {(t().flight_timer_s ?? 0).toFixed(0)}s
                 </div>
               </div>
             </div>
+
+            <Show when={(t().warnings?.length ?? 0) > 0}>
+              <div
+                data-testid="hud-warnings"
+                class="flex flex-wrap gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2"
+              >
+                {t().warnings?.map((w) => (
+                  <span class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-mono text-amber-200 uppercase">
+                    {w.replaceAll("_", " ")}
+                  </span>
+                ))}
+              </div>
+            </Show>
 
             <div data-testid="hud-axes" class="space-y-2">
               <AxisBar label="THROTTLE (W/S)" value={t().axes.throttle} testId="axis-throttle" />

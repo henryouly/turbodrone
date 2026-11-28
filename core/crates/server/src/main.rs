@@ -1,10 +1,12 @@
-//! Surveillance drone core server binary (`DRONE_TYPE=sim`).
+//! Surveillance drone core server binary (`DRONE_TYPE=sim` or `DRONE_TYPE=x69_lg`).
 
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use server::{ServerConfig, SimVideoMode, spawn_server};
+use drone_core::SafetyConfig;
+use drone_x69::{DEFAULT_CONTROL_PORT, DEFAULT_DRONE_IP, DEFAULT_RTSP_URL};
+use server::{DroneBackendConfig, ServerConfig, SimVideoMode, spawn_server};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -17,13 +19,6 @@ async fn main() {
         .init();
 
     let drone_type = env::var("DRONE_TYPE").unwrap_or_else(|_| "sim".to_string());
-    if drone_type != "sim" {
-        eprintln!(
-            "unsupported DRONE_TYPE='{drone_type}' in Phase 1 (only 'sim' is implemented; hardware 'x69_lg' lands in Phase 2)"
-        );
-        std::process::exit(2);
-    }
-
     let host: IpAddr = env::var("HTTP_HOST")
         .unwrap_or_else(|_| "127.0.0.1".to_string())
         .parse()
@@ -33,52 +28,86 @@ async fn main() {
         .parse()
         .expect("invalid HTTP_PORT");
 
-    let sim_mode = env::var("SIM_VIDEO_MODE").unwrap_or_else(|_| "synthetic".to_string());
-    let width: u32 = env::var("SIM_WIDTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1280);
-    let height: u32 = env::var("SIM_HEIGHT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(720);
-    let fps: u32 = env::var("SIM_FPS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+    let backend = match drone_type.as_str() {
+        "sim" => {
+            let sim_mode = env::var("SIM_VIDEO_MODE").unwrap_or_else(|_| "synthetic".to_string());
+            let width: u32 = env::var("SIM_WIDTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1280);
+            let height: u32 = env::var("SIM_HEIGHT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(720);
+            let fps: u32 = env::var("SIM_FPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30);
 
-    let video_mode = match sim_mode.as_str() {
-        "mp4" => {
-            let path = PathBuf::from(
-                env::var("SIM_MP4_PATH")
-                    .unwrap_or_else(|_| "tests/fixtures/sim_test_10s.mp4".to_string()),
-            );
-            SimVideoMode::Mp4 {
-                path,
-                width,
-                height,
-                fps,
+            let video_mode = match sim_mode.as_str() {
+                "mp4" => {
+                    let path = PathBuf::from(
+                        env::var("SIM_MP4_PATH")
+                            .unwrap_or_else(|_| "tests/fixtures/sim_test_10s.mp4".to_string()),
+                    );
+                    SimVideoMode::Mp4 {
+                        path,
+                        width,
+                        height,
+                        fps,
+                    }
+                }
+                "webcam" => {
+                    let device =
+                        env::var("SIM_WEBCAM_DEVICE").unwrap_or_else(|_| "/dev/video0".to_string());
+                    SimVideoMode::Webcam {
+                        device,
+                        width,
+                        height,
+                        fps,
+                    }
+                }
+                _ => SimVideoMode::Synthetic { width, height, fps },
+            };
+            DroneBackendConfig::Sim { video_mode }
+        }
+        "x69_lg" => {
+            let drone_ip: IpAddr = env::var("X69_DRONE_IP")
+                .unwrap_or_else(|_| DEFAULT_DRONE_IP.to_string())
+                .parse()
+                .expect("invalid X69_DRONE_IP");
+            let control_port: u16 = env::var("X69_CONTROL_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_CONTROL_PORT);
+            if !drone_ip.is_loopback() && env::var("ALLOW_HARDWARE_X69").as_deref() != Ok("1") {
+                eprintln!(
+                    "REFUSED: DRONE_TYPE=x69_lg targeting non-loopback {drone_ip}:{control_port} requires ALLOW_HARDWARE_X69=1"
+                );
+                std::process::exit(2);
+            }
+            let rtsp_url =
+                env::var("X69_RTSP_URL").unwrap_or_else(|_| DEFAULT_RTSP_URL.to_string());
+            let prefer_vaapi = env::var("MEDIA_VAAPI").as_deref() != Ok("0");
+            DroneBackendConfig::X69Lg {
+                control_addr: SocketAddr::new(drone_ip, control_port),
+                rtsp_url,
+                prefer_vaapi,
             }
         }
-        "webcam" => {
-            let device =
-                env::var("SIM_WEBCAM_DEVICE").unwrap_or_else(|_| "/dev/video0".to_string());
-            SimVideoMode::Webcam {
-                device,
-                width,
-                height,
-                fps,
-            }
+        other => {
+            eprintln!("unsupported DRONE_TYPE='{other}' (expected 'sim' or 'x69_lg')");
+            std::process::exit(2);
         }
-        _ => SimVideoMode::Synthetic { width, height, fps },
     };
 
     let static_dir = env::var("STATIC_DIR").ok().map(PathBuf::from);
     let config = ServerConfig {
         bind_addr: SocketAddr::new(host, port),
-        video_mode,
+        backend,
         jpeg_quality: 80,
         static_dir,
+        safety: SafetyConfig::default(),
     };
 
     let handle = spawn_server(config).await.expect("failed to start server");

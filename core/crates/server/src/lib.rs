@@ -1,4 +1,5 @@
-//! Core HTTP & WebSocket hub (`/health`, `/api/metrics`, `/ws/video`, `/ws/telemetry`, `/ws/control`).
+//! Core HTTP & WebSocket hub (`/health`, `/api/metrics`, `/ws/video`, `/ws/telemetry`, `/ws/control`)
+//! with deterministic `SafetyWatchdog` supervision across both `drone-sim` and `drone-x69`.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -14,14 +15,16 @@ use axum::routing::get;
 use axum::{Json, Router};
 use bytes::{BufMut, Bytes, BytesMut};
 use drone_core::{
-    CameraTiltState, ControlFlags, FlightCommand, FlightTransport, PixelFormat, SpeedTier,
-    StickAxes, VideoFrame, VideoSource,
+    CameraTiltState, ControlFlags, FlightCommand, FlightTransport, PixelFormat, SafetyAction,
+    SafetyConfig, SafetyWatchdog, SpeedTier, StickAxes, VideoFrame, VideoSource, WatchdogWarning,
 };
 use drone_sim::{
     Mp4VideoConfig, Mp4VideoSource, SimPhysicsConfig, SimulatorTransport, SyntheticVideoSource,
     WebcamVideoConfig, WebcamVideoSource,
 };
+use drone_x69::{X69LgTransport, X69TransportConfig};
 use futures_util::{SinkExt, StreamExt};
+use media::{HevcVideoSource, RtspIngestConfig};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, broadcast, watch};
@@ -63,13 +66,27 @@ pub enum SimVideoMode {
     },
 }
 
+/// Active drone backend (`sim` or physical/emulated `x69_lg`).
+#[derive(Debug, Clone)]
+pub enum DroneBackendConfig {
+    Sim {
+        video_mode: SimVideoMode,
+    },
+    X69Lg {
+        control_addr: SocketAddr,
+        rtsp_url: String,
+        prefer_vaapi: bool,
+    },
+}
+
 /// Server runtime configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
-    pub video_mode: SimVideoMode,
+    pub backend: DroneBackendConfig,
     pub jpeg_quality: i32,
     pub static_dir: Option<PathBuf>,
+    pub safety: SafetyConfig,
 }
 
 impl ServerConfig {
@@ -77,15 +94,18 @@ impl ServerConfig {
     pub fn synthetic_for_test(width: u32, height: u32, fps: u32) -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            video_mode: SimVideoMode::Synthetic { width, height, fps },
+            backend: DroneBackendConfig::Sim {
+                video_mode: SimVideoMode::Synthetic { width, height, fps },
+            },
             jpeg_quality: 75,
             static_dir: None,
+            safety: SafetyConfig::default(),
         }
     }
 }
 
-/// Simulated 3D pose included in telemetry broadcasts.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Simulated or estimated 3D pose included in telemetry broadcasts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct PosePayload {
     pub x: f32,
     pub y: f32,
@@ -111,6 +131,8 @@ pub struct TelemetryPayload {
     pub encode_ms: f32,
     pub tick_count: u64,
     pub video_clients: usize,
+    pub flight_timer_s: f32,
+    pub warnings: Vec<WatchdogWarning>,
 }
 
 /// Health JSON payload returned by `GET /health`.
@@ -125,10 +147,11 @@ pub struct HealthPayload {
     pub encode_ms: f32,
     pub tick_count: u64,
     pub video_clients: usize,
+    pub warnings: Vec<WatchdogWarning>,
 }
 
 /// Control messages accepted over `/ws/control`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
     Axes {
@@ -278,9 +301,104 @@ struct VideoMetrics {
     running: bool,
 }
 
+#[derive(Default)]
+struct HardwareShadowState {
+    airborne: bool,
+    emergency_stopped: bool,
+    camera_tilt: CameraTiltState,
+    speed_tier: SpeedTier,
+    axes: StickAxes,
+    tick_count: u64,
+}
+
+enum ActiveTransport {
+    Sim(SimulatorTransport),
+    X69Lg {
+        transport: X69LgTransport,
+        shadow: Mutex<HardwareShadowState>,
+    },
+}
+
+impl ActiveTransport {
+    fn drone_type(&self) -> &'static str {
+        match self {
+            Self::Sim(_) => "sim",
+            Self::X69Lg { .. } => "x69_lg",
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        match self {
+            Self::Sim(s) => s.is_connected(),
+            Self::X69Lg { transport, .. } => transport.is_connected(),
+        }
+    }
+
+    fn reset_estop(&self) {
+        match self {
+            Self::Sim(s) => s.reset_estop(),
+            Self::X69Lg { shadow, .. } => {
+                shadow
+                    .lock()
+                    .expect("shadow mutex poisoned")
+                    .emergency_stopped = false;
+            }
+        }
+    }
+
+    async fn send_command(&self, cmd: &FlightCommand) {
+        match self {
+            Self::Sim(s) => {
+                let _ = s.send_command(cmd).await;
+            }
+            Self::X69Lg { transport, shadow } => {
+                let _ = transport.send_command(cmd).await;
+                let mut st = shadow.lock().expect("shadow mutex poisoned");
+                if cmd.flags.emergency_stop {
+                    st.emergency_stopped = true;
+                    st.airborne = false;
+                    st.axes = StickAxes::NEUTRAL;
+                } else if !st.emergency_stopped {
+                    if cmd.flags.land {
+                        st.airborne = false;
+                        st.axes = StickAxes::NEUTRAL;
+                    } else if cmd.flags.takeoff {
+                        st.airborne = true;
+                    }
+                    st.camera_tilt = cmd.camera_tilt;
+                    st.speed_tier = cmd.speed_tier;
+                    st.axes = if st.airborne {
+                        cmd.effective_axes()
+                    } else {
+                        StickAxes::NEUTRAL
+                    };
+                }
+            }
+        }
+    }
+
+    fn step(&self, dt_secs: f32) {
+        match self {
+            Self::Sim(s) => s.step(dt_secs),
+            Self::X69Lg { shadow, .. } => {
+                let mut st = shadow.lock().expect("shadow mutex poisoned");
+                st.tick_count = st.tick_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn is_airborne(&self) -> bool {
+        match self {
+            Self::Sim(s) => s.state().airborne,
+            Self::X69Lg { shadow, .. } => shadow.lock().expect("shadow mutex poisoned").airborne,
+        }
+    }
+}
+
 struct AppState {
-    transport: SimulatorTransport,
+    transport: ActiveTransport,
     desired_cmd: Mutex<FlightCommand>,
+    watchdog: Mutex<SafetyWatchdog>,
     video_hub: VideoHub,
     telemetry_tx: broadcast::Sender<String>,
     video_metrics: Mutex<VideoMetrics>,
@@ -289,32 +407,67 @@ struct AppState {
 
 impl AppState {
     fn build_telemetry(&self) -> TelemetryPayload {
-        let sim = self.transport.state();
+        let now = tokio::time::Instant::now();
+        let safety = self
+            .watchdog
+            .lock()
+            .expect("watchdog mutex poisoned")
+            .evaluate(now);
         let vm = self
             .video_metrics
             .lock()
             .expect("video metrics mutex poisoned");
-        TelemetryPayload {
-            frame_id: vm.frame_id,
-            timestamp_ms: now_epoch_ms(),
-            drone_type: "sim".to_string(),
-            connected: sim.connected,
-            airborne: sim.airborne,
-            emergency_stopped: sim.emergency_stopped,
-            pose: PosePayload {
-                x: sim.x,
-                y: sim.y,
-                z: sim.z,
-                yaw_deg: sim.yaw_deg,
-            },
-            camera_tilt: sim.camera_tilt_state,
-            camera_tilt_deg: sim.camera_tilt_deg,
-            speed_tier: sim.speed_tier,
-            axes: sim.axes,
-            fps_video: vm.fps_video,
-            encode_ms: vm.encode_ms,
-            tick_count: sim.tick_count,
-            video_clients: self.video_hub.client_count(),
+
+        match &self.transport {
+            ActiveTransport::Sim(sim_t) => {
+                let sim = sim_t.state();
+                TelemetryPayload {
+                    frame_id: vm.frame_id,
+                    timestamp_ms: now_epoch_ms(),
+                    drone_type: "sim".to_string(),
+                    connected: sim.connected,
+                    airborne: sim.airborne,
+                    emergency_stopped: sim.emergency_stopped || safety.estop_locked,
+                    pose: PosePayload {
+                        x: sim.x,
+                        y: sim.y,
+                        z: sim.z,
+                        yaw_deg: sim.yaw_deg,
+                    },
+                    camera_tilt: sim.camera_tilt_state,
+                    camera_tilt_deg: sim.camera_tilt_deg,
+                    speed_tier: sim.speed_tier,
+                    axes: sim.axes,
+                    fps_video: vm.fps_video,
+                    encode_ms: vm.encode_ms,
+                    tick_count: sim.tick_count,
+                    video_clients: self.video_hub.client_count(),
+                    flight_timer_s: safety.flight_timer_s,
+                    warnings: safety.warnings,
+                }
+            }
+            ActiveTransport::X69Lg { transport, shadow } => {
+                let st = shadow.lock().expect("shadow mutex poisoned");
+                TelemetryPayload {
+                    frame_id: vm.frame_id,
+                    timestamp_ms: now_epoch_ms(),
+                    drone_type: "x69_lg".to_string(),
+                    connected: transport.is_connected(),
+                    airborne: st.airborne,
+                    emergency_stopped: st.emergency_stopped || safety.estop_locked,
+                    pose: PosePayload::default(),
+                    camera_tilt: st.camera_tilt,
+                    camera_tilt_deg: 0.0,
+                    speed_tier: st.speed_tier,
+                    axes: st.axes,
+                    fps_video: vm.fps_video,
+                    encode_ms: vm.encode_ms,
+                    tick_count: st.tick_count,
+                    video_clients: self.video_hub.client_count(),
+                    flight_timer_s: safety.flight_timer_s,
+                    warnings: safety.warnings,
+                }
+            }
         }
     }
 
@@ -344,7 +497,7 @@ fn encode_binary_video_frame(frame: &VideoFrame, quality: i32) -> Result<Bytes, 
                 .to_vec()
         }
         PixelFormat::Hevc => {
-            return Err("raw HEVC encoding to JPEG requires Phase 2.3 media-ffi".to_string());
+            return Err("raw HEVC frames must be decoded via media-ffi before JPEG encode".into());
         }
     };
 
@@ -355,21 +508,22 @@ fn encode_binary_video_frame(frame: &VideoFrame, quality: i32) -> Result<Bytes, 
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthPayload> {
-    let sim = state.transport.state();
+    let t = state.build_telemetry();
     let vm = state
         .video_metrics
         .lock()
         .expect("video metrics mutex poisoned");
     Json(HealthPayload {
         status: "ok".to_string(),
-        drone_type: "sim".to_string(),
-        connected: sim.connected,
+        drone_type: state.transport.drone_type().to_string(),
+        connected: state.transport.is_connected(),
         video_running: vm.running,
         frame_id: vm.frame_id,
         fps_video: vm.fps_video,
         encode_ms: vm.encode_ms,
-        tick_count: sim.tick_count,
+        tick_count: t.tick_count,
         video_clients: state.video_hub.client_count(),
+        warnings: t.warnings,
     })
 }
 
@@ -421,7 +575,6 @@ async fn handle_ws_telemetry(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.telemetry_tx.subscribe();
 
-    // Send an immediate initial snapshot on connect.
     if let Ok(initial) = serde_json::to_string(&state.build_telemetry())
         && sender.send(Message::Text(initial.into())).await.is_err()
     {
@@ -458,8 +611,80 @@ async fn ws_control_handler(
     ws.on_upgrade(move |socket| handle_ws_control(socket, state))
 }
 
+fn apply_control_message(
+    state: &AppState,
+    parsed: ControlMessage,
+) -> (bool, Option<FlightCommand>) {
+    let mut immediate_estop = false;
+    let mut immediate_dispatch: Option<FlightCommand> = None;
+
+    let mut desired = state
+        .desired_cmd
+        .lock()
+        .expect("desired_cmd mutex poisoned");
+    match parsed {
+        ControlMessage::Axes {
+            roll,
+            pitch,
+            throttle,
+            yaw,
+        } => {
+            desired.axes = StickAxes::new(roll, pitch, throttle, yaw);
+            immediate_dispatch = Some(*desired);
+        }
+        ControlMessage::Command { action, value } => match action {
+            ControlAction::Takeoff => {
+                desired.flags.takeoff = true;
+                immediate_dispatch = Some(*desired);
+                desired.flags.takeoff = false;
+            }
+            ControlAction::Land => {
+                desired.flags.land = true;
+                desired.axes = StickAxes::NEUTRAL;
+                immediate_dispatch = Some(*desired);
+                desired.flags.land = false;
+            }
+            ControlAction::Estop => {
+                *desired = FlightCommand::emergency_stop();
+                state
+                    .watchdog
+                    .lock()
+                    .expect("watchdog mutex poisoned")
+                    .trigger_estop();
+                immediate_estop = true;
+            }
+            ControlAction::ResetEstop => {
+                state
+                    .watchdog
+                    .lock()
+                    .expect("watchdog mutex poisoned")
+                    .reset_estop();
+                state.transport.reset_estop();
+                *desired = FlightCommand::neutral();
+                immediate_dispatch = Some(*desired);
+            }
+            ControlAction::SetTilt => {
+                let raw = i32::from(value.unwrap_or(0));
+                desired.camera_tilt = CameraTiltState::from_raw_clamped(raw);
+                immediate_dispatch = Some(*desired);
+            }
+            ControlAction::SetSpeedTier => {
+                let raw = i32::from(value.unwrap_or(1));
+                desired.speed_tier = SpeedTier::from_index_clamped(raw);
+                immediate_dispatch = Some(*desired);
+            }
+        },
+    }
+    (immediate_estop, immediate_dispatch)
+}
+
 async fn handle_ws_control(mut socket: WebSocket, state: Arc<AppState>) {
-    state.control_clients.fetch_add(1, Ordering::SeqCst);
+    let new_count = state.control_clients.fetch_add(1, Ordering::SeqCst) + 1;
+    state
+        .watchdog
+        .lock()
+        .expect("watchdog mutex poisoned")
+        .set_ws_client_count(new_count, tokio::time::Instant::now());
 
     while let Some(Ok(msg)) = socket.next().await {
         let text = match msg {
@@ -473,72 +698,39 @@ async fn handle_ws_control(mut socket: WebSocket, state: Arc<AppState>) {
             continue;
         };
 
-        let mut immediate_estop = false;
-        let mut immediate_dispatch: Option<FlightCommand> = None;
-
-        {
-            let mut desired = state
-                .desired_cmd
-                .lock()
-                .expect("desired_cmd mutex poisoned");
-            match parsed {
-                ControlMessage::Axes {
-                    roll,
-                    pitch,
-                    throttle,
-                    yaw,
-                } => {
-                    desired.axes = StickAxes::new(roll, pitch, throttle, yaw);
-                    immediate_dispatch = Some(*desired);
-                }
-                ControlMessage::Command { action, value } => match action {
-                    ControlAction::Takeoff => {
-                        desired.flags.takeoff = true;
-                        immediate_dispatch = Some(*desired);
-                        desired.flags.takeoff = false;
-                    }
-                    ControlAction::Land => {
-                        desired.flags.land = true;
-                        desired.axes = StickAxes::NEUTRAL;
-                        immediate_dispatch = Some(*desired);
-                        desired.flags.land = false;
-                    }
-                    ControlAction::Estop => {
-                        *desired = FlightCommand::emergency_stop();
-                        immediate_estop = true;
-                    }
-                    ControlAction::ResetEstop => {
-                        state.transport.reset_estop();
-                        *desired = FlightCommand::neutral();
-                        immediate_dispatch = Some(*desired);
-                    }
-                    ControlAction::SetTilt => {
-                        let raw = i32::from(value.unwrap_or(0));
-                        desired.camera_tilt = CameraTiltState::from_raw_clamped(raw);
-                        immediate_dispatch = Some(*desired);
-                    }
-                    ControlAction::SetSpeedTier => {
-                        let raw = i32::from(value.unwrap_or(1));
-                        desired.speed_tier = SpeedTier::from_index_clamped(raw);
-                        immediate_dispatch = Some(*desired);
-                    }
-                },
-            }
-        }
+        let (immediate_estop, immediate_dispatch) = apply_control_message(&state, parsed);
 
         if immediate_estop {
             let estop_cmd = FlightCommand::emergency_stop();
-            let _ = state.transport.send_command(&estop_cmd).await;
+            state.transport.send_command(&estop_cmd).await;
             state.transport.step(0.04);
             state.broadcast_telemetry();
         } else if let Some(cmd) = immediate_dispatch {
-            let _ = state.transport.send_command(&cmd).await;
+            let now = tokio::time::Instant::now();
+            let (safe_cmd, _) = state
+                .watchdog
+                .lock()
+                .expect("watchdog mutex poisoned")
+                .apply(&cmd, now);
+            state.transport.send_command(&safe_cmd).await;
+            state
+                .watchdog
+                .lock()
+                .expect("watchdog mutex poisoned")
+                .set_airborne(state.transport.is_airborne(), now);
             state.broadcast_telemetry();
         }
     }
 
-    // Fail-safe: when the last /ws/control client disconnects, zero sticks & tilt immediately.
-    if state.control_clients.fetch_sub(1, Ordering::SeqCst) == 1 {
+    let remaining = state.control_clients.fetch_sub(1, Ordering::SeqCst) - 1;
+    let now = tokio::time::Instant::now();
+    state
+        .watchdog
+        .lock()
+        .expect("watchdog mutex poisoned")
+        .set_ws_client_count(remaining, now);
+
+    if remaining == 0 {
         let neutral_cmd = {
             let mut desired = state
                 .desired_cmd
@@ -548,7 +740,12 @@ async fn handle_ws_control(mut socket: WebSocket, state: Arc<AppState>) {
             desired.camera_tilt = CameraTiltState::Neutral;
             *desired
         };
-        let _ = state.transport.send_command(&neutral_cmd).await;
+        let (safe_cmd, _) = state
+            .watchdog
+            .lock()
+            .expect("watchdog mutex poisoned")
+            .apply(&neutral_cmd, now);
+        state.transport.send_command(&safe_cmd).await;
         state.broadcast_telemetry();
     }
 }
@@ -576,35 +773,45 @@ impl Drop for ServerHandle {
     }
 }
 
-fn build_video_source(mode: &SimVideoMode) -> Box<dyn VideoSource> {
-    match mode {
-        SimVideoMode::Mp4 {
-            path,
-            width,
-            height,
-            fps,
-        } => Box::new(Mp4VideoSource::new(Mp4VideoConfig {
-            path: path.clone(),
-            width: *width,
-            height: *height,
-            fps: *fps,
-            loop_playback: true,
-            realtime_pacing: true,
-        })),
-        SimVideoMode::Webcam {
-            device,
-            width,
-            height,
-            fps,
-        } => Box::new(WebcamVideoSource::new(WebcamVideoConfig {
-            device: device.clone(),
-            width: *width,
-            height: *height,
-            fps: *fps,
-        })),
-        SimVideoMode::Synthetic { width, height, fps } => {
-            Box::new(SyntheticVideoSource::new(*width, *height, *fps))
-        }
+fn build_video_source(backend: &DroneBackendConfig) -> Box<dyn VideoSource> {
+    match backend {
+        DroneBackendConfig::Sim { video_mode } => match video_mode {
+            SimVideoMode::Mp4 {
+                path,
+                width,
+                height,
+                fps,
+            } => Box::new(Mp4VideoSource::new(Mp4VideoConfig {
+                path: path.clone(),
+                width: *width,
+                height: *height,
+                fps: *fps,
+                loop_playback: true,
+                realtime_pacing: true,
+            })),
+            SimVideoMode::Webcam {
+                device,
+                width,
+                height,
+                fps,
+            } => Box::new(WebcamVideoSource::new(WebcamVideoConfig {
+                device: device.clone(),
+                width: *width,
+                height: *height,
+                fps: *fps,
+            })),
+            SimVideoMode::Synthetic { width, height, fps } => {
+                Box::new(SyntheticVideoSource::new(*width, *height, *fps))
+            }
+        },
+        DroneBackendConfig::X69Lg {
+            rtsp_url,
+            prefer_vaapi,
+            ..
+        } => Box::new(HevcVideoSource::new(
+            RtspIngestConfig::new(rtsp_url.clone()),
+            *prefer_vaapi,
+        )),
     }
 }
 
@@ -629,8 +836,27 @@ fn spawn_control_task(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>)
                         desired.flags = ControlFlags::default();
                         snapshot
                     };
-                    let _ = state.transport.send_command(&cmd).await;
+                    let now = tokio::time::Instant::now();
+                    let (safe_cmd, safety) = state
+                        .watchdog
+                        .lock()
+                        .expect("watchdog mutex poisoned")
+                        .apply(&cmd, now);
+                    state.transport.send_command(&safe_cmd).await;
                     state.transport.step(0.04);
+                    if safety.action == SafetyAction::Land {
+                        state
+                            .watchdog
+                            .lock()
+                            .expect("watchdog mutex poisoned")
+                            .set_airborne(false, now);
+                    } else {
+                        state
+                            .watchdog
+                            .lock()
+                            .expect("watchdog mutex poisoned")
+                            .set_airborne(state.transport.is_airborne(), now);
+                    }
                     state.broadcast_telemetry();
                 }
             }
@@ -641,11 +867,11 @@ fn spawn_control_task(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>)
 fn spawn_video_task(
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
-    video_mode: SimVideoMode,
+    backend: DroneBackendConfig,
     jpeg_quality: i32,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut source = build_video_source(&video_mode);
+        let mut source = build_video_source(&backend);
         if let Err(err) = source.start().await {
             warn!("failed to start video source: {err}");
             state.video_hub.close_all();
@@ -678,6 +904,12 @@ fn spawn_video_task(
                     break;
                 }
             };
+
+            state
+                .watchdog
+                .lock()
+                .expect("watchdog mutex poisoned")
+                .record_video_frame(tokio::time::Instant::now());
 
             let frame_id = frame.frame_id;
             let enc_start = Instant::now();
@@ -721,22 +953,39 @@ fn spawn_video_task(
     })
 }
 
-/// Spawns the `axum` HTTP/WebSocket server, 25 Hz simulator control loop, and video encoder task.
+/// Spawns the `axum` HTTP/WebSocket server, 25 Hz control/watchdog loop, and video encoder task.
 pub async fn spawn_server(config: ServerConfig) -> Result<ServerHandle, std::io::Error> {
-    // Bind socket BEFORE spawning background tasks so bind errors never leak child processes.
     let listener = TcpListener::bind(config.bind_addr).await?;
     let addr = listener.local_addr()?;
 
-    let mut transport = SimulatorTransport::new(SimPhysicsConfig::default());
-    transport
-        .connect()
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let transport = match &config.backend {
+        DroneBackendConfig::Sim { .. } => {
+            let mut sim = SimulatorTransport::new(SimPhysicsConfig::default());
+            sim.connect()
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            ActiveTransport::Sim(sim)
+        }
+        DroneBackendConfig::X69Lg { control_addr, .. } => {
+            let mut x69 = X69LgTransport::new(X69TransportConfig {
+                target_addr: *control_addr,
+                ..X69TransportConfig::default()
+            });
+            x69.connect()
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            ActiveTransport::X69Lg {
+                transport: x69,
+                shadow: Mutex::new(HardwareShadowState::default()),
+            }
+        }
+    };
 
     let (telemetry_tx, _) = broadcast::channel::<String>(32);
     let state = Arc::new(AppState {
         transport,
         desired_cmd: Mutex::new(FlightCommand::neutral()),
+        watchdog: Mutex::new(SafetyWatchdog::new(config.safety)),
         video_hub: VideoHub::default(),
         telemetry_tx,
         video_metrics: Mutex::new(VideoMetrics::default()),
@@ -748,7 +997,7 @@ pub async fn spawn_server(config: ServerConfig) -> Result<ServerHandle, std::io:
     let video_task = spawn_video_task(
         Arc::clone(&state),
         shutdown_rx.clone(),
-        config.video_mode,
+        config.backend,
         config.jpeg_quality,
     );
 

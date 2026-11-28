@@ -1,6 +1,7 @@
 //! Core hardware-agnostic drone control models and traits.
 
 pub mod control;
+pub mod safety;
 pub mod transport;
 pub mod video;
 
@@ -8,6 +9,7 @@ pub use control::{
     CameraTiltState, ControlFlags, FlightCommand, InvalidControlValue, SpeedTier, StickAxes,
     apply_deadzone, clamp_axis, sanitize_axis,
 };
+pub use safety::{SafetyAction, SafetyConfig, SafetyStatus, SafetyWatchdog, WatchdogWarning};
 pub use transport::{FlightTransport, TransportError};
 pub use video::{PixelFormat, VideoError, VideoFrame, VideoSource};
 

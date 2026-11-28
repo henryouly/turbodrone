@@ -81,9 +81,9 @@ flowchart LR
 **Milestone Goal:** Achieve reliable manual flight, camera tilt, and 720p HEVC RTSP video on the physical **Loiley X69** through `core/`, guarded by deterministic Rust safety watchdogs.
 
 ### Phase 2.1 — X69 UDP RC Transport (`core/crates/drone-x69`)
-- [ ] Implement `X69LgTransport` sending 28-byte wrapped packets (`ca 47 d5 00 14 00 00 00` + 20-byte `66 14 ... 99` XOR-checksummed payload) at 25 Hz to `172.16.11.1:23458`.
-- [ ] Add 1 Hz background `D1` keepalive (`ca 47 d1 00 00 00 00 00`), roll/pitch speed scaling (`0.55`, `0.75`, `1.0`), and momentary camera tilt (`byte 7`, `0x08`/`0x10`).
-- [ ] Port packet-format unit tests from [`test_x69_lg_protocol.py`](../../references/backend/tests/test_x69_lg_protocol.py) to Rust `#[test]`.
+- [x] Implement `X69LgTransport` sending 28-byte wrapped packets (`ca 47 d5 00 14 00 00 00` + 20-byte `66 14 ... 99` XOR-checksummed payload) at 25 Hz to `172.16.11.1:23458`.
+- [x] Add 1 Hz background `D1` keepalive (`ca 47 d1 00 00 00 00 00`), roll/pitch speed scaling (`0.55`, `0.75`, `1.0`), and momentary camera tilt (`byte 7`, `0x08`/`0x10`).
+- [x] Port packet-format unit tests from [`test_x69_lg_protocol.py`](../../references/backend/tests/test_x69_lg_protocol.py) to Rust `#[test]`.
 - **Verification:**
   - Run `cargo test -p drone-x69` verifying exact byte-for-byte parity with TurboDrone's Python `X69LgRcProtocolAdapter` (wrapper magic, LE length, XOR checksum, one-shot flag clearing, tilt bits, speed tiers).
   - Run a loopback UDP socket integration test measuring actual TX cadence over 5 seconds (`25 Hz ± 1 Hz` RC packets and `1 Hz ± 0.1 Hz` `D1` keepalives).
@@ -96,15 +96,15 @@ flowchart LR
   - Confirm each physical reaction (camera servo tilts up/down, takeoff spins motors, land descends, E-Stop immediately cuts motors) matches the exact bit sent.
 
 ### Phase 2.3 — 720p HEVC RTSP/TCP Ingest & On-Demand Decode (`core/crates/media` + `media-ffi`)
-- [ ] Integrate pure-Rust **`retina`** (`scottlamb/retina`) over RTSP/TCP to pull `rtsp://172.16.11.1/live/ch00_1` (H.265), wait for an IDR keyframe, extract VPS/SPS/PPS extradata, and broadcast raw HEVC packets via `tokio::sync::broadcast`.
-- [ ] Build a thin `media-ffi` crate wrapping minimal `libavcodec`/`libswscale` C APIs (SentryShot-style, no `ffmpeg` CLI) running in `spawn_blocking` (**Intel VA-API `vaapi`** hardware decode with software CPU fallback) + `turbojpeg` for `/ws/video` and clean auto-reconnect on stalls.
+- [x] Integrate pure-Rust **`retina`** (`scottlamb/retina`) over RTSP/TCP to pull `rtsp://172.16.11.1/live/ch00_1` (H.265), wait for an IDR keyframe, extract VPS/SPS/PPS extradata, and broadcast raw HEVC packets via `tokio::sync::broadcast`.
+- [x] Build a thin `media-ffi` crate wrapping minimal `libavcodec`/`libswscale` C APIs (SentryShot-style, no `ffmpeg` CLI) running in `spawn_blocking` (**Intel VA-API `vaapi`** hardware decode with software CPU fallback) + `turbojpeg` for `/ws/video` and clean auto-reconnect on stalls.
 - **Verification:**
   - Run automated test against a local mock RTSP HEVC server (e.g., `mediamtx` + `ffmpeg` test source): verify decoded dimensions (`1280×720`), valid IDR-synced broadcast packets, valid JPEG output, and automatic recovery within `5 s` after killing and restarting the RTSP server mid-stream.
   - Bench-test against the live Loiley X69 RTSP endpoint for 3 continuous minutes checking frame rate stability and zero decoder memory growth.
 
 ### Phase 2.4 — Core Safety Watchdogs (`core/crates/drone-core`)
-- [ ] Implement instant `EStop` lockout (`Space` hotkey + red UI button) requiring explicit disarm/reset.
-- [ ] Add video-stall hover/reconnect/auto-land watchdog, max flight-time timer (default `5 min`, warning at 80%), and WebSocket-disconnect hover/land policy.
+- [x] Implement instant `EStop` lockout (`Space` hotkey + red UI button) requiring explicit disarm/reset.
+- [x] Add video-stall hover/reconnect/auto-land watchdog, max flight-time timer (default `5 min`, warning at 80%), and WebSocket-disconnect hover/land policy.
 - **Verification:**
   - Deterministic unit/integration tests using `tokio::time::pause()` (simulated clock):
     - Assert `EStop` rejects subsequent autonomous/manual stick commands until explicit `Reset`.

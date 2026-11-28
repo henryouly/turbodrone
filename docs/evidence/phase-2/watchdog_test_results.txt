@@ -1,0 +1,133 @@
+# Phase 2 Automated Verification Results (drone-x69, media-ffi, media, drone-core watchdogs)
+# timestamp=2026-11-28T19:24:20Z
+
+=== 1. cargo test -p drone-core -p drone-x69 -p media-ffi -p media ===
+   Compiling tokio v1.54.1
+   Compiling serde_json v1.0.154
+   Compiling drone-core v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/drone-core)
+   Compiling retina v0.4.22
+   Compiling drone-x69 v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/drone-x69)
+   Compiling media v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/media)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.19s
+     Running unittests src/lib.rs (target/debug/build/drone-core/cbd868c81513c6b7/out/drone_core-cbd868c81513c6b7)
+
+running 15 tests
+test control::tests::axis_clamping_limits_autonomous_outputs ... ok
+test control::tests::camera_tilt_state_stays_in_0_1_2 ... ok
+test control::tests::deadzone_zeroes_small_inputs_and_preserves_larger_ones ... ok
+test control::tests::flight_command_estop_forces_neutral_effective_axes ... ok
+test control::tests::sanitize_axis_clamps_out_of_range_and_zeroes_non_finite ... ok
+test control::tests::speed_tier_bounds_stay_in_0_to_2 ... ok
+test control::tests::stick_axes_deserialize_clamps_malformed_inputs ... ok
+test control::tests::speed_tiers_scale_roll_and_pitch_only ... ok
+test control::tests::stick_axes_new_enforces_bounds_and_nan_safety ... ok
+test safety::tests::estop_lockout_rejects_commands_until_explicit_reset ... ok
+test safety::tests::flight_timer_warns_at_80_percent_and_lands_at_100_percent ... ok
+test safety::tests::video_stall_triggers_hover_at_2s_and_land_at_8s ... ok
+test safety::tests::ws_disconnect_hovers_immediately_and_lands_after_10s ... ok
+test tests::flight_transport_trait_is_object_safe ... ok
+test tests::video_source_trait_is_object_safe ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/drone-x69/7781f52ee33c80e6/out/drone_x69-7781f52ee33c80e6)
+
+running 7 tests
+test protocol::tests::camera_tilt_up_down_bits_are_momentary_state ... ok
+test protocol::tests::d1_keepalive_matches_native_socket ... ok
+test protocol::tests::estop_forces_neutral_axes_in_wire_packet ... ok
+test protocol::tests::idle_packet_matches_lg_optical_flow_shape ... ok
+test protocol::tests::one_shot_flags_and_checksum_match_python_adapter ... ok
+test protocol::tests::speed_scale_affects_roll_and_pitch_only ... ok
+test protocol::tests::wire_packet_wraps_control_payload_like_native_socket ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/loopback_cadence.rs (target/debug/build/drone-x69/67aab6ada5381b68/out/loopback_cadence-67aab6ada5381b68)
+
+running 1 test
+test x69_loopback_udp_maintains_25hz_rc_and_1hz_d1_keepalive_over_5s ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.00s
+
+     Running unittests src/lib.rs (target/debug/build/media/20a1cf73269e42c6/out/media-20a1cf73269e42c6)
+
+running 1 test
+test annexb::tests::converts_4byte_length_prefixed_nalus_to_annexb ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rtsp_ingest.rs (target/debug/build/media/71c02f990417f0a7/out/rtsp_ingest-71c02f990417f0a7)
+
+running 1 test
+[AVHWDeviceContext @ 0x7fe2680227c0] No VA display found for device /dev/dri/renderD128.
+test rtsp_hevc_ingest_decodes_720p_jpeg_and_recovers_after_server_restart ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+     Running unittests src/lib.rs (target/debug/build/media-ffi/17506f7a2454f359/out/media_ffi-17506f7a2454f359)
+
+running 1 test
+[AVHWDeviceContext @ 0x7f9ed8011980] No VA display found for device /dev/dri/renderD128.
+[hevc @ 0x7f9ed8011140] Two slices reporting being the first in the same frame.
+test tests::decodes_720p_hevc_annexb_idr_to_rgb24 ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+   Doc-tests drone_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests drone_x69
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests media
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests media_ffi
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+=== 2. cargo test -p server --test ws_hub ===
+   Compiling tokio v1.54.1
+   Compiling drone-core v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/drone-core)
+   Compiling hyper v1.13.0
+   Compiling hyper-util v0.1.21
+   Compiling retina v0.4.22
+   Compiling tokio-tungstenite v0.29.0
+   Compiling tower v0.5.3
+   Compiling tokio-util v0.7.20
+   Compiling tower-http v0.6.11
+   Compiling media v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/media)
+   Compiling axum v0.8.9
+   Compiling drone-sim v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/drone-sim)
+   Compiling drone-x69 v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/drone-x69)
+   Compiling tokio-tungstenite v0.26.2
+   Compiling server v0.1.0 (/home/antigravity/henryouly/turbodrone/core/crates/server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 27.39s
+     Running tests/ws_hub.rs (target/debug/build/server/69a62d1f83e9041a/out/ws_hub-69a62d1f83e9041a)
+
+running 2 tests
+test control_ws_disconnect_zeroes_axes_immediately ... ok
+test ws_hub_video_dropping_queue_and_control_telemetry_roundtrip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+
+
+=== 3. cargo clippy --workspace --all-targets -- -D warnings & rustfmt ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.22s
+
+=== 4. Hardware safety interlock check (DRONE_TYPE=x69_lg without ALLOW_HARDWARE_X69=1) ===
+REFUSED: DRONE_TYPE=x69_lg targeting non-loopback 172.16.11.1:23458 requires ALLOW_HARDWARE_X69=1
+[PASS] server refused DRONE_TYPE=x69_lg without ALLOW_HARDWARE_X69=1
