@@ -14,14 +14,14 @@ This roadmap uses **`Phase X`** for major milestones and **`Phase X.Y`** for sma
 ```mermaid
 flowchart LR
     P1["Phase 1\nFoundation & Simulator"] --> P2["Phase 2\nX69 Hardware & Safety"]
-    P2 --> P3["Phase 3\nPerson/Face Detection & Tracking"]
+    P2 --> P3["Phase 3\nPerson/Face & Monocular Depth"]
     P3 --> P4["Phase 4\nKnown People Recognition"]
-    P4 --> P5["Phase 5\nPatrol & PID Follow"]
+    P4 --> P5["Phase 5\nOutdoor Patrol, Depth Shield & PID Follow"]
     P5 --> P6["Phase 6\nRecording"]
     P6 --> P7["Phase 7\nPlayback"]
     P7 --> P8["Phase 8\nAlert"]
     P8 --> P9["Phase 9\nIncident Log"]
-    P9 --> P10["Phase 10\nArUco Waypoint Patrol"]
+    P9 --> P10["Phase 10\nOutdoor ArUco Waypoint Patrol"]
     P10 --> P11["Phase 11\nProduction Hardening"]
 ```
 
@@ -125,12 +125,12 @@ flowchart LR
 
 ---
 
-## Phase 3 — Person & Face Detection, Tracking & Live Overlays (`server/` + `core/` + `web/`)
+## Phase 3 — Person, Face & Monocular Depth Perception (`server/` + `core/` + `web/`)
 
-**Milestone Goal:** Stand up the decoupled Python/gRPC vision pipeline for real-time person detection (CPU YOLO for dev behind a pluggable `ModelBackend`), persistent multi-object tracking, and face localization/alignment, rendered as frame-synchronized overlays in `web/`.
+**Milestone Goal:** Stand up the decoupled Python/gRPC vision pipeline for real-time person detection (CPU YOLO for dev behind a pluggable `ModelBackend`), persistent multi-object tracking, face localization/alignment, and **monocular CV depth estimation** (for GPS-free / LiDAR-free outdoor obstacle avoidance), rendered as frame-synchronized overlays with inspection controls in `web/`.
 
 ### Phase 3.1 — Shared gRPC Contract & Latest-Frame Bridge
-- [ ] Author `core/proto/vision.proto` (`AnalyzeFrame`, `Health`, plus extensibility fields for Phase 4 gallery RPCs and Phase 10 ArUco flags).
+- [ ] Author `core/proto/vision.proto` (`AnalyzeFrame`, `Health`, plus `estimate_depth` / `DepthSummary` for 5-sector obstacle clearance, and extensibility fields for Phase 4 gallery RPCs and Phase 10 ArUco flags).
 - [ ] Generate Rust `tonic` client (`core/crates/vision-client`) and Python `grpcio` stubs (`server/`).
 - [ ] Implement overwrite-on-new latest-frame slot in `core/` (never queues stale frames) and `500 ms` ML heartbeat watchdog.
 - **Verification:**
@@ -140,10 +140,10 @@ flowchart LR
 ### Phase 3.2 — Pluggable `ModelBackend`, CPU YOLO Person Detection & ByteTrack (`server/`)
 - [ ] Set up `server/` Python package (`uv` + `pyproject.toml`) serving gRPC over Linux UDS (`/tmp/surveillance-ml.sock`).
 - [ ] Define a pluggable `ModelBackend` interface (`ML_BACKEND=local_cpu` default for dev; `ML_BACKEND=ovms` wired in Phase 11.1 for prod).
-- [ ] Implement `LocalCpuBackend` with Ultralytics **CPU YOLO** (`yolov11n`/`yolov8n`, `classes=[0]`, configurable `imgsz=320`/`416`) + ByteTrack to emit normalized person bounding boxes with persistent `track_id` and detection confidence.
+- [ ] Implement `LocalCpuBackend` with Ultralytics **YOLO26n** (`yolo26n`, NMS-free, `classes=[0]`, configurable `imgsz=416`/`320`; `yolo11n` fallback) + ByteTrack to emit normalized person bounding boxes with persistent `track_id` and detection confidence.
 - **Verification:**
   - Run `pytest` on a labeled multi-person fixture video (2 people crossing paths + brief 0.5 s occlusion): assert person detection recall $\ge 90\%$, boxes normalized within `[0, 1]`, and `track_id` persistence across occlusion.
-  - Benchmark CPU `AnalyzeFrame` p50/p95 latency on dev host (`< 70 ms` on CPU at `imgsz=320`).
+  - Benchmark CPU `AnalyzeFrame` p50/p95 latency on dev host (`< 50 ms` on CPU at `imgsz=416`/`320`).
 
 ### Phase 3.3 — Face Detection & Landmark Alignment on Tracked Persons (`server/`)
 - [ ] Integrate InsightFace **SCRFD** face detector on upper-body/head crops of active person tracks.
@@ -151,22 +151,32 @@ flowchart LR
 - **Verification:**
   - Run `pytest` on fixture clips with frontal faces, profile faces, and turned-away subjects: assert frontal face detection recall $\ge 95\%$, accurate `face_visible=false` when back is turned, and valid 5-point landmarks inside the head crop.
 
-### Phase 3.4 — Frame-Synchronized Live Detection Overlays (`web/`)
-- [ ] Pair `/ws/telemetry` person/face detections with the painted `/ws/video` `frame_id`.
-- [ ] Render `<svg>` person bounding boxes, nested face bounding boxes, `track_id`, confidence, and live ML FPS / p95 latency readout.
+### Phase 3.4 — Monocular CV Depth Estimation & 5-Sector Obstacle Clearance (`server/`)
+- [ ] Integrate **Depth Anything V2 Small** (`depth-anything-v2-small` / Metric Outdoor Small via `onnxruntime` CPU behind `ModelBackend`, with MiDaS Small fallback and configurable frame stride for dev CPU budgets).
+- [ ] Implement sky/ground ROI masking, near-quantile aggregation across 5 horizontal forward sectors (`left`, `center_left`, `center`, `center_right`, `right`), temporal EMA smoothing, and low-confidence detection (sun washout / blur) to emit `DepthSummary` (`sector_clearance_m`, `min_center_clearance_m`, `suggested_avoid_yaw`, `ObstacleAlert`, `confidence`).
 - **Verification:**
-  - Run `vitest` verifying frame-ID buffer matching and stale-overlay fallback logic.
-  - Run Playwright test verifying person and face `<svg>` boxes render at exact normalized coordinates with `track_id` labels when mock telemetry arrives.
+  - Run `pytest` on outdoor obstacle-approach fixture clips (tree/pillar/wall dead-ahead, obstacle left with open right, clear yard): assert monotonic decrease in `min_center_clearance_m` on approach, `BLOCKED` alert fires before threshold, `suggested_avoid_yaw` points toward the open sector $\ge 90\%$ of frames, and washed-out/blank frames drop `confidence` to trigger `OBSTACLE_UNKNOWN`.
+  - Benchmark CPU depth latency and confirm combined YOLO + depth pipeline stays within the `500 ms` watchdog budget on dev CPU (with OVMS acceleration in Phase 11.1).
+
+### Phase 3.5 — Frame-Synchronized Overlays, Depth HUD, Capabilities & Inspection UX (`core/` + `web/`)
+- [ ] Expose `GET /api/capabilities` (backend-supported controls across `drone-sim` and `drone-x69`) and `POST /api/capture/photo` (zero-reencode snapshot from `core/`'s latest JPEG buffer).
+- [ ] Pair `/ws/telemetry` person/face detections and `DepthSummary` with the painted `/ws/video` `frame_id`.
+- [ ] Render `<svg>` person bounding boxes, nested face bounding boxes, `track_id`, confidence, **5-sector depth clearance bar** (green/amber/red), and live ML FPS / p95 latency readout.
+- [ ] Wrap `<canvas>` + `<svg>` in a shared **`1×–4×` digital zoom & drag-pan viewport** (keeping overlays pixel-locked while inspecting distant outdoor subjects) and add a floating instant-snapshot shutter button.
+- **Verification:**
+  - Run `vitest` verifying frame-ID buffer matching, stale-overlay fallback, depth-bar alert mapping, and zoom/pan coordinate math.
+  - Run Playwright test verifying person/face `<svg>` boxes and 5-sector depth HUD render accurately, `1×–4×` zoom transforms both `<canvas>` and `<svg>` together, and clicking the shutter button hits `POST /api/capture/photo` and saves a valid JPEG.
 
 ### Phase 3 E2E Verification & Required Evidence
-- **E2E Scenario:** Run all three processes (`core/` + `server/` + `web/`) with the real **Loiley X69** camera (stationary/hand-held, props off). Have 2 testers walk across the 720p RTSP feed, cross paths, turn away from the camera, and turn back toward it; kill and restart `server/` mid-run to verify ML watchdog recovery.
+- **E2E Scenario:** Run all three processes (`core/` + `server/` + `web/`) with the real **Loiley X69** camera outdoors (stationary/hand-held, props off). Have 2 testers walk across the 720p RTSP feed, cross paths, turn away/back, walk toward a yard tree/fence (verifying live depth sector clearance shifts `CLEAR → CAUTION → BLOCKED` and suggests the open side), snap a photo via `web/`, and kill/restart `server/` mid-run to verify ML watchdog recovery.
 - **Pass Thresholds:**
-  - End-to-end throughput $\ge 15\text{ FPS}$ with ML inference p95 $< 60\text{ ms}$.
+  - End-to-end throughput $\ge 15\text{ FPS}$ (dev CPU strided depth acceptable; full-rate under Phase 11 OVMS) with ML inference staying well inside the `500 ms` watchdog.
   - Both testers retain stable `track_id` values across brief occlusions; nested face boxes appear cleanly whenever facing the camera and clear cleanly when turned away.
+  - Depth HUD accurately flags `BLOCKED` on close outdoor obstacles and recommends the open horizontal sector.
   - Killing `server/` trips the `500 ms` ML-disconnected warning in `web/` without crashing `core/`.
 - **Required Evidence (`docs/evidence/phase-3/`):**
-  - `detection_tracking_eval.json` — pytest person recall, face recall, track-ID stability, and p50/p95 inference latency metrics.
-  - `phase3_detection_demo.mp4` — `web/` screen recording showing synchronized person + face boxes and stable track IDs on the live X69 RTSP feed.
+  - `detection_tracking_depth_eval.json` — pytest person recall, face recall, track-ID stability, depth obstacle-approach/sector accuracy, and p50/p95 inference latency metrics.
+  - `phase3_detection_demo.mp4` — `web/` screen recording showing synchronized person + face boxes, 5-sector depth clearance bar, `1×–4×` zoom/pan, and instant snapshot capture on the live X69 RTSP feed.
   - `watchdog_fault_log.txt` — `core/` structured log proving clean `500 ms` ML-timeout detection and recovery on `server/` restart.
 
 ---
@@ -200,8 +210,8 @@ flowchart LR
   - Run integration test: enroll a person via REST, restart both `core/` and `server/`, and assert `server/` reloads the persisted embedding automatically without manual intervention.
 
 ### Phase 4.4 — SolidJS Known-People Enrollment UI & Identity Overlays (`web/`)
-- [ ] Build the **Known People** page in `web/` to add/delete people, upload multiple reference photos per person, or capture a live face snapshot directly from the active drone feed.
-- [ ] Upgrade Phase 3.4 `<svg>` overlays to color-code tracks by identity state (`Known` green with name + match score, `Pending` amber with countdown, `Unknown` red).
+- [ ] Build the **Known People** page in `web/` to add/delete people, upload multiple reference photos per person, or capture a live face snapshot directly from the active drone feed (reusing Phase 3.5's zero-reencode `POST /api/capture/photo`).
+- [ ] Upgrade Phase 3.5 `<svg>` overlays to color-code tracks by identity state (`Known` green with name + match score, `Pending` amber with countdown, `Unknown` red).
 - **Verification:**
   - Run Playwright E2E test: enroll a person via photo upload and live snapshot in `web/`, verify gallery list updates, and assert green (`Known`), amber (`Pending`), and red (`Unknown`) overlays render accurately from telemetry.
 
@@ -218,69 +228,90 @@ flowchart LR
 
 ---
 
-## Phase 5 — Autonomous Patrol & PID Follow Loop
+## Phase 5 — Autonomous Outdoor Patrol, Depth Obstacle Avoidance & PID Follow
 
-**Milestone Goal:** Close the autonomous control loop in `core/`: take off into hover-and-scan patrol, pause to verify detected people using Phase 4 identity states, and smoothly follow `Unknown` targets using PID yaw/pitch + motorized camera tilt.
+**Milestone Goal:** Close the autonomous outdoor control loop in `core/`: calibrate gyro on the ground, take off into declarative patrol (hover-and-scan or depth-guarded perimeter loops), avoid yard obstacles using monocular CV depth without GPS/LiDAR, verify detected people using Phase 4 identity states, and smoothly follow `Unknown` targets using depth-guarded PID yaw/pitch + motorized camera tilt.
 
-### Phase 5.1 — Surveillance Finite State Machine & Two-Step Arming (`core/crates/drone-core` + `web/`)
-- [ ] Implement FSM transitions: `Idle → Armed → Takeoff → Patrol → Investigate → Follow → SearchLost → Patrol / Landing / Manual / EStop`.
+### Phase 5.1 — Surveillance FSM, Two-Step Arming & Ground-Only Calibration (`core/crates/drone-core` + `web/`)
+- [ ] Implement FSM transitions: `Idle → Armed → Takeoff → Patrol ↔ AvoidObstacle / Investigate → Follow ↔ AvoidObstacle / SearchLost → Patrol / Landing / Manual / EStop`.
 - [ ] Enforce two-step arming in both `core/` and `web/`: autonomous takeoff requires explicit **"Arm & Start Patrol"** confirmation (rejecting un-armed takeoff commands).
+- [ ] Enforce ground-only **Pre-Patrol Gyro Calibration** (`FLAG_CALIBRATE`, `0x04`): allowed only in `Idle` (rejected whenever airborne or `EStopLocked`), surfaced in `web/` based on `GET /api/capabilities`.
 - [ ] Add unit and simulation tests covering every legal transition and timeout path.
 - **Verification:**
-  - Run `cargo test -p drone-core -- fsm`: exhaustive state-transition matrix tests asserting valid transitions, rejection of un-armed takeoff or illegal transitions (`EStop → Patrol` blocked until `Reset`), and deterministic timer expirations (`Takeoff` warmup, `T_verify`, `T_lost`, `T_search`).
+  - Run `cargo test -p drone-core -- fsm`: exhaustive state-transition matrix tests asserting valid transitions, rejection of un-armed takeoff, airborne gyro-calibrate rejection, illegal transition blocks (`EStop → Patrol` blocked until `Reset`), and deterministic timer expirations (`Takeoff` warmup, `T_avoid`, `T_verify`, `T_lost`, `T_search`).
 
-### Phase 5.2 — Hover-and-Scan Patrol Engine & Multi-Zone Presets
+### Phase 5.2 — Declarative `PatrolStep` Patrol Engine & Multi-Zone Presets (`core/crates/drone-core` + `storage`)
 - [ ] Implement post-takeoff optical-flow hover warmup timer before autonomous movement starts.
-- [ ] Build configurable patrol modes persisted in SQLite (`patrol_zones`): **360° Room Sweep** and **Sector / Doorway Sentry** combining slow yaw sweeps with periodic camera tilt pulses.
+- [ ] Build a synchronous 25 Hz declarative `PatrolStep` engine (`Hold { axes, tilt, duration }`, `YawSweep`, `TiltStep`, `Dwell`) driven by monotonic `tokio::time::Instant` (zero background sleep threads, 1-tick `<= 40 ms` preemption) persisted in SQLite (`patrol_zones.steps_json`):
+  - **360° Yard / Area Sweep**: Hover-in-place slow yaw rotation + periodic camera tilt steps + brief `Dwell` pauses for crisp face capture.
+  - **Sector / Driveway / Gate Sentry**: Oscillating yaw arc + tilt scan + `Dwell` pauses.
+  - **Depth-Guarded Perimeter Loop (`Circle` / `Square` / Custom Legs)**: Bounded (`<= 0.25–0.35`) forward/yaw perimeter sequences that **require active monocular depth avoidance** and explicit clear-perimeter confirmation.
 - **Verification:**
-  - Run simulation test (`cargo test -p drone-core -- patrol`): verify `360° Room Sweep` emits steady clamped yaw + periodic tilt steps, and `Sector Sentry` reverses yaw cleanly at configured sweep intervals without exceeding drift/output caps.
+  - Run simulation test (`cargo test -p drone-core -- patrol`): verify `360° Sweep`, `Sector Sentry`, and `Circle`/`Square` leg sequences step deterministically under `tokio::time::pause()`, respect output caps, reject open-loop perimeter start if depth estimation is disabled/unhealthy, and preempt in `<= 1` tick on person detection or manual input.
 
-### Phase 5.3 — PID Yaw, Pitch, Camera Tilt & Sticky Multi-Target Lock
-- [ ] Implement pure-Rust PID controllers for yaw (horizontal centering) and pitch (box-width standoff maintenance + retreat when too close), plus momentary tilt pulse logic for vertical centering.
-- [ ] Add derivative low-pass filter, integral anti-windup, configurable deadzones, indoor output clamps ($\le 35\%$), and slew-rate limiting.
-- [ ] Implement **sticky target lock** on the active `Unknown` `track_id` (ignoring additional unknown people entering frame until the locked target is lost) plus a `select_target(track_id)` control command so the operator can click any bounding box in `web/` to switch targets.
+### Phase 5.3 — Monocular Depth Obstacle Shield & `AvoidObstacle` Reflex (`core/crates/drone-core`)
+- [ ] Implement `ObstacleShield` wrapping autonomous forward motion (`Patrol`, `Follow`, Phase 10 `ArUco`) using Phase 3.4's 5-sector `DepthSummary`:
+  - **`CAUTION` (`< 2.5 m`)**: Proportionally scale down forward `pitch` and apply a gentle yaw bias toward the clearest horizontal sector.
+  - **`BLOCKED` (`< 1.3 m`, sustained $N$ frames)**: Immediately clamp forward `pitch <= 0.0` (tiny bounded retreat `<= 0.15` only if `< 0.8 m`), transition to `AvoidObstacle`, and yaw in place toward the widest open sector (`left` vs. `right`, with hysteresis) until center clearance recovers `> 2.2 m` for a settle window, then resume the prior state.
+  - **Trapped Timeout (`T_avoid`, default `6.0 s`)**: Hold safe hover, raise operator alert, and auto-land if unattended.
+  - **Depth-Stale / Low-Confidence & Blind-Spot Guards**: Clamp forward pitch to `0.0` whenever depth telemetry is stale (`> 500 ms`) or `OBSTACLE_UNKNOWN`, and aggressively cap forward pitch when `camera_tilt` is pitched sharply downward.
+- **Verification:**
+  - Run closed-loop virtual-obstacle tests (`cargo test -p drone-core -- obstacle`):
+    - Drone flying a `Square`/`Circle` perimeter toward a tree/pillar slows smoothly in `CAUTION`, stops with `pitch <= 0.0` in `BLOCKED`, yaws toward the open side without left-right thrashing, and resumes patrol with zero collisions.
+    - Surrounded dead-end triggers safe hover/land at `T_avoid`.
+    - Stale depth (`> 500 ms`) or `OBSTACLE_UNKNOWN` immediately clamps forward pitch to `0.0`.
+
+### Phase 5.4 — Depth-Guarded PID Yaw, Pitch, Camera Tilt & Sticky Multi-Target Lock
+- [ ] Implement pure-Rust PID controllers for yaw (horizontal centering) and pitch (box-width standoff maintenance + bounded retreat when too close), plus momentary tilt pulse logic for vertical centering.
+- [ ] Pipe `Follow` pitch/yaw outputs through the Phase 5.3 **Depth Obstacle Shield** so the drone never collides with a tree, fence, or parked car while pursuing an `Unknown` person.
+- [ ] Add derivative low-pass filter, integral anti-windup, configurable deadzones, autonomous output clamps ($\le 35\%$), and slew-rate limiting.
+- [ ] Implement **sticky target lock** on the active `Unknown` `track_id` (ignoring additional unknown people entering frame until the locked target is lost) plus a `select_target(track_id)` control command so the operator can click any bounding box in `web/` to switch targets (working cleanly alongside `1×–4×` zoom/pan).
 - **Verification:**
   - Run closed-loop step-response and multi-target unit tests in `drone-core`:
     - Offset target (`x=0.85`, `width=0.15`) converges within deadzone without overshoot $> 15\%$ and never violates output clamp ($\le 0.35$) or slew-rate limit.
-    - Close target (`width=0.90`) produces negative pitch (retreat).
+    - Close target (`width=0.90`) produces bounded negative pitch (retreat).
+    - Tree/pillar placed between drone and `Unknown` target causes Depth Shield to brake/steer around obstacle before resuming pursuit.
     - High/low target (`y=0.15` / `y=0.80`) emits bounded momentary tilt pulses (`0x08` / `0x10`) and returns to neutral inside deadzone.
     - Introduce a closer second `Unknown` track while following `track_id=1` → assert lock stays on `track_id=1` until explicit `select_target(2)` switches immediately to `track_id=2`.
 
-### Phase 5.4 — Target Loss Recovery & Manual Supremacy
+### Phase 5.5 — Target Loss Recovery, Backend Manual Supremacy & Manual-Only Flight Feel
 - [ ] Implement `SearchLost` behavior: immediately zero pitch/roll on target loss and yaw-scan in the last known direction for `T_search` seconds before resuming `Patrol`.
-- [ ] Enforce strict manual override: any non-zero stick input or mode button in `web/` immediately drops out of autonomous states into `Manual`.
+- [ ] Enforce strict **backend-side** manual override in `core/`: any non-zero stick input immediately drops out of `Takeoff`/`Patrol`/`AvoidObstacle`/`Investigate`/`Follow`/`SearchLost` into `Manual` (never relying on the browser to cancel autonomy).
+- [ ] Add **Manual Flight Feel Profiles** (`Precise` / `Normal` / `Aggressive` expo curves) applied **exclusively to manual stick inputs** for smooth outdoor/indoor takeover; strictly bypass manual expo in all autonomous modes.
 - **Verification:**
   - Run `drone-sim` integration tests:
     - Drop target from ML detections while in `Follow` → assert pitch/roll drop to `0.0` within 1 tick, `SearchLost` scans in last horizontal error direction, re-locks if target returns, or returns to `Patrol` after `T_search`.
-    - Inject a `0.05` stick command during `Takeoff`, `Patrol`, `Investigate`, `Follow`, and `SearchLost` → assert immediate transition to `Manual` in every state.
+    - Inject a `0.05` stick command during `Takeoff`, `Patrol`, `AvoidObstacle`, `Investigate`, `Follow`, and `SearchLost` → assert immediate transition to `Manual` in every state.
+    - Switch manual feel to `Precise` and assert manual sticks apply gentle expo while autonomous PID outputs remain identical and linear.
 
-### Phase 5.5 — Live Tuning UI & Indoor Flight Validation (`web/` + X69)
-- [ ] Build live PID sliders, deadzone/standoff inputs, click-to-switch target bounding boxes, two-step arm confirmation modal, and patrol zone selector in `web/` backed by SQLite `pid_profiles`.
-- [ ] Validate full `Idle → Arm → Takeoff → Patrol → Investigate → Follow → SearchLost → Patrol` loop first in `drone-sim`, then indoors on the Loiley X69 with prop guards.
+### Phase 5.6 — Live Tuning UI & Supervised Outdoor Flight Validation (`web/` + X69)
+- [ ] Build live PID sliders, depth obstacle-shield threshold inputs (`d_caution`, `d_stop`, `d_clear`), manual `Flight Feel` selector (`Precise`/`Normal`/`Aggressive`), ground-only **Calibrate Gyro** button, click-to-switch target bounding boxes, two-step arm confirmation modal, and patrol zone selector (`360° Sweep`, `Sector Sentry`, depth-guarded `Circle`/`Square`) in `web/` backed by SQLite `pid_profiles` and `patrol_zones`.
+- [ ] Validate full `Idle → Calibrate → Arm → Takeoff → Patrol → AvoidObstacle → Investigate → Follow → SearchLost → Patrol` loop first in `sim:scene` (outdoor yard with virtual trees/fences + `x69_outdoor_breeze` wind profile), then outdoors on the Loiley X69 in calm wind (`< 3 m/s`, prop guards on).
 - **Verification:**
-  - UI + REST test: adjust PID gains and active patrol zone in `web/`, verify hot-reload in `core/` telemetry immediately without restarting flight, and confirm persistence across server restart.
-  - Complete simulated full-mission dry run before any real X69 autonomous flight.
+  - UI + REST test: adjust PID gains, depth thresholds, flight feel, and active patrol zone in `web/`, verify hot-reload in `core/` telemetry immediately without restarting flight, and confirm persistence across server restart.
+  - Complete simulated full-mission dry run (including obstacle avoidance under `x69_outdoor_breeze`) before any real X69 autonomous flight.
 
 ### Phase 5 E2E Verification & Required Evidence
-- **E2E Scenario:** Run two full autonomous missions — **(A) Simulator E2E** and **(B) Real Indoor Loiley X69 Flight (with prop guards in a clear room)**:
-  1. Complete two-step **Arm & Start Patrol** confirmation in `web/` → drone takes off, stabilizes, and begins hover-and-scan patrol.
-  2. Enrolled `Known` person walks into frame → drone enters `Investigate`, identifies `Known`, and resumes `Patrol`.
-  3. Unenrolled `Unknown` person enters frame and walks slowly left/right/back → drone enters `Follow`, smoothly yaws/pitches/tilts to keep them centered at standoff distance (and holds sticky lock if a second person crosses frame).
-  4. `Unknown` person steps behind cover → drone enters `SearchLost`, hovers and scans, then returns to `Patrol` after timeout.
-  5. Operator touches manual stick → drone immediately switches to `Manual` and lands safely.
+- **E2E Scenario:** Run two full autonomous missions — **(A) Outdoor Yard `sim:scene` E2E** and **(B) Real Supervised Outdoor Loiley X69 Flight (calm wind `< 3 m/s`, prop guards on, clear yard with soft/safe test obstacle)**:
+  1. Run ground-only **Calibrate Gyro**, complete two-step **Arm & Start Patrol** confirmation in `web/` → drone takes off, stabilizes, and begins patrol (hover-and-scan or depth-guarded perimeter leg).
+  2. Drone approaches a yard obstacle (virtual tree/pillar in sim; safe foam/cardboard obstacle outdoors) → Depth Shield transitions `CLEAR → CAUTION → BLOCKED` (`AvoidObstacle`), brakes forward pitch to `0`, yaws cleanly toward the open sector, and resumes `Patrol`.
+  3. Enrolled `Known` person walks into frame → drone enters `Investigate`, identifies `Known`, and resumes `Patrol`.
+  4. Unenrolled `Unknown` person enters frame and walks slowly left/right/back → drone enters `Follow`, smoothly yaws/pitches/tilts to keep them centered at standoff distance while respecting depth clearance (and holds sticky lock if a second person crosses frame).
+  5. `Unknown` person steps behind cover → drone enters `SearchLost`, hovers and scans, then returns to `Patrol` after timeout.
+  6. Operator touches manual stick (`Precise` feel) → drone immediately switches to `Manual` and lands safely.
 - **Pass Thresholds:**
-  - All state transitions occur in expected order with zero oscillations or unsafe pitch spikes (all autonomous axes $\le 35\%$).
+  - All state transitions occur in expected order with zero obstacle collisions, zero oscillations, and zero unsafe pitch spikes (all autonomous axes $\le 35\%$).
   - Manual override latency `< 80 ms` from browser keypress to `Manual` state in `core/`.
 - **Required Evidence (`docs/evidence/phase-5/`):**
-  - `fsm_pid_test_results.txt` — `cargo test` output for FSM, two-step arming, patrol engine, PID step response, sticky lock, and manual override tests.
-  - `flight_telemetry_trace.csv` (or `.json`) — timestamped log of `fsm_state`, target `(x, y, width)`, and commanded `(yaw, pitch, tilt)` across the full mission proving smooth PID convergence.
-  - `phase5_autonomous_flight.mp4` — synchronized external room video + `web/` screen capture showing the complete Arm/Takeoff → Patrol → Known ignore → Unknown follow → SearchLost → Manual override sequence.
+  - `fsm_pid_depth_test_results.txt` — `cargo test` output for FSM, two-step arming, ground-only calibration, declarative `PatrolStep` engine, `ObstacleShield` / `AvoidObstacle`, PID step response, sticky lock, manual-only flight feel, and manual override tests.
+  - `flight_telemetry_trace.csv` (or `.json`) — timestamped log of `fsm_state`, 5-sector `depth` clearances, target `(x, y, width)`, and commanded `(yaw, pitch, tilt)` across the full mission proving smooth avoidance and PID convergence.
+  - `phase5_autonomous_flight.mp4` — synchronized external yard video + `web/` screen capture showing the complete Calibrate → Arm/Takeoff → Patrol → AvoidObstacle → Known ignore → Unknown follow → SearchLost → Manual override sequence.
 
 ---
 
 ## Phase 6 — Recording (SentryShot-Style Crash-Safe `.mdat`/`.meta`)
 
-**Milestone Goal:** Capture crash-safe, zero-transcode raw HEVC video evidence with `5 s` IDR-aligned pre-event context and JPEG thumbnails whenever an `Unknown` person is confirmed, with near-zero CPU overhead on the 25 Hz flight loop.
+**Milestone Goal:** Capture crash-safe, zero-transcode raw HEVC video evidence with `5 s` IDR-aligned pre-event context and JPEG thumbnails whenever an `Unknown` person is confirmed (or toggled manually from `web/`), with near-zero CPU overhead on the 25 Hz flight loop.
 
 ### Phase 6.1 — Compressed HEVC IDR-Aligned Pre-Event Ring Buffer (`core/crates/media`)
 - [ ] Subscribe to `retina`'s raw compressed HEVC broadcast channel and maintain a bounded circular buffer continuously holding at least `5 s` of raw HEVC samples anchored at the oldest IDR keyframe (with a hard RAM ceiling).
@@ -288,8 +319,8 @@ flowchart LR
 - **Verification:**
   - Run `cargo test -p media -- ring_buffer`: feed 60 seconds of synthetic HEVC GOPs at 30 FPS and assert the flushed pre-roll always starts on an IDR keyframe (`random_access_present`), spans `>= 5.0 s`, and keeps RAM strictly bounded.
 
-### Phase 6.2 — Crash-Safe `.mdat`/`.meta` Writer, Post-Roll Merge & Thumbnail Capture (`core/crates/media`)
-- [ ] Build an async recording state machine (`Idle → Recording → PostRoll → Closed`) triggered on FSM entry into `Follow` (`Unknown` confirmed) and optionally manual "Record" toggle.
+### Phase 6.2 — Crash-Safe `.mdat`/`.meta` Writer, Post-Roll Merge, Manual `REC` & Thumbnail Capture (`core/crates/media` + `core/crates/server`)
+- [ ] Build an async recording state machine (`Idle → Recording → PostRoll → Closed`) triggered on FSM entry into `Follow` (`Unknown` confirmed) **or** manual `POST /api/recording/start` & `POST /api/recording/stop` endpoints (zero-transcode raw HEVC — avoiding blocking MJPEG-AVI re-encoding on the video pump thread).
 - [ ] Write raw HEVC payload bytes continuously to `data/clips/<clip_id>.mdat` and append fixed 25-byte sample records (`flags`, `pts`, `dts_offset`, `duration`, `offset`, `size`) plus header/extradata to `data/clips/<clip_id>.meta` (modeled on SentryShot's crash-safe format).
 - [ ] Merge back-to-back triggers occurring during the `3 s` `PostRoll` into the same active recording rather than fragmenting short clips.
 - [ ] Capture a best-frame JPEG snapshot thumbnail (`data/clips/<clip_id>.jpg`, preferring the highest-confidence/largest bounding-box frame).
@@ -297,22 +328,23 @@ flowchart LR
   - Integration test feeding synthetic HEVC GOPs (`t=0..25 s`), triggering `Follow` at `t=10 s`, ending at `t=15 s`:
     - Assert `.meta` header + 25-byte sample records parse cleanly, start on an IDR keyframe around `t<=5 s`, end around `t=18 s`, and every sample's `(offset, size)` maps within `.mdat`.
   - Re-trigger `Follow` at `t=16.5 s` (inside post-roll) → assert a single continuous `.mdat`/`.meta` recording is produced.
+  - Trigger manual `POST /api/recording/start` → `stop` → assert valid `.mdat`/`.meta` clip without affecting 25 Hz RC cadence.
 
-### Phase 6.3 — Crash Resilience, Disk Quota & Recording Status Telemetry (`core/crates/media` + `web/`)
+### Phase 6.3 — Crash Resilience, Disk Quota & Floating Capture Controls (`core/crates/media` + `web/`)
 - [ ] Verify partial `.mdat`/`.meta` recordings remain readable up to the last flushed sample even if `core/` is killed with `SIGKILL` or hits `EStop` mid-recording (truncate any incomplete trailing `< 25` byte `.meta` record on read).
 - [ ] Add configurable clip storage quota (max GB or max retention days) with automatic FIFO eviction of oldest `.mdat`/`.meta`/`.jpg` sets.
-- [ ] Broadcast `recording: { active, clip_id, duration_s }` in `/ws/telemetry` and render a live `REC` badge in `web/`.
+- [ ] Broadcast `recording: { active, clip_id, duration_s }` in `/ws/telemetry` and render floating `CaptureControls` (pulsing manual `REC` toggle + instant shutter snapshot button) in `web/`.
 - **Verification:**
   - Integration tests: simulate abrupt truncation / `SIGKILL` mid-recording → assert reader cleanly recovers all prior complete frames; fill temp clips directory past quota → assert oldest `.mdat`/`.meta`/`.jpg` sets are evicted cleanly.
 
 ### Phase 6 E2E Verification & Required Evidence
-- **E2E Scenario:** Run `core/` + `server/` + `web/` (simulator or Loiley X69) with `REC` indicator visible. Have an `Unknown` person enter frame at `t=10 s`, remain for `5 s`, step away for `1.5 s` (re-entering during post-roll), then leave cleanly. In a second run, send `SIGKILL` mid-recording and verify the partial recording remains readable.
+- **E2E Scenario:** Run `core/` + `server/` + `web/` (simulator or Loiley X69) with `CaptureControls` and `REC` indicator visible. Test manual `REC` start/stop + instant photo snapshot, then have an `Unknown` person enter frame at `t=10 s`, remain for `5 s`, step away for `1.5 s` (re-entering during post-roll), and leave cleanly. In a second run, send `SIGKILL` mid-recording and verify the partial recording remains readable.
 - **Pass Thresholds:**
   - `.mdat`/`.meta` captures the full IDR-aligned `5 s` pre-roll, continuous merged event, and `3 s` post-roll with zero encoding CPU spike.
   - High-res JPEG thumbnail clearly shows the `Unknown` subject.
   - 25 Hz RC loop jitter stays `< 5 ms` throughout pre-buffer flush and continuous disk writes; `SIGKILL` partial recording still yields playable frames.
 - **Required Evidence (`docs/evidence/phase-6/`):**
-  - `recording_test_results.txt` — `cargo test -p media` output (IDR ring buffer, `.mdat`/`.meta` parser, post-roll merge, quota eviction, `SIGKILL` truncation recovery).
+  - `recording_test_results.txt` — `cargo test -p media` output (IDR ring buffer, `.mdat`/`.meta` parser, post-roll merge, manual `REC` toggle, quota eviction, `SIGKILL` truncation recovery).
   - `sample_clip.mdat` + `sample_clip.meta` + `sample_clip.jpg` + `clip_inspect.txt` — actual recorded clip set, thumbnail, and sample-index summary proving IDR pre-roll and duration.
   - `rc_jitter_during_rec.json` — RC tick timing stats proving `< 5 ms` jitter while recording.
 
@@ -330,16 +362,16 @@ flowchart LR
   - Run `cargo test -p media -- mp4_muxer` + `ffprobe` on muxed output asserting valid playable MP4 (`hevc` native and `h264` fallback).
   - Run `cargo test -p server -- clips_api`: assert `Range: bytes=0-1023` returns `206 Partial Content` with valid `Content-Range`, and traversal IDs (`../secret`) return `400`/`404`.
 
-### Phase 7.2 — Recorded Detection & FSM Timeline Sidecar (`core/crates/media` + `core/crates/server`)
-- [ ] Write a lightweight frame-aligned sidecar (`data/clips/<clip_id>.events.jsonl`) during recording capturing clip-relative timestamp (`offset_ms`), `fsm_state`, `active_target_track_id`, and `persons[]` bounding boxes/identities.
+### Phase 7.2 — Recorded Detection, Depth & FSM Timeline Sidecar (`core/crates/media` + `core/crates/server`)
+- [ ] Write a lightweight frame-aligned sidecar (`data/clips/<clip_id>.events.jsonl`) during recording capturing clip-relative timestamp (`offset_ms`), `fsm_state`, `active_target_track_id`, 5-sector `depth` alert/clearance summary, and `persons[]` bounding boxes/identities.
 - [ ] Expose `GET /api/clips/:id/events` returning the parsed timeline for synchronized replay.
 - **Verification:**
   - Automated integration test verifying `.events.jsonl` offsets stay aligned within `±50 ms` of `.meta` sample PTS timestamps across pre-roll, follow, and post-roll, and `GET /api/clips/:id/events` returns valid JSON.
 
 ### Phase 7.3 — SolidJS Clip Player & Synchronized Overlay Replay (`web/`)
 - [ ] Build a reusable `ClipPlayer` component in `web/`: auto-detect browser HEVC capability (`video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"')`) to choose native HEVC vs `?codec=h264` automatically, with Play/Pause, `-1/+1` frame-step buttons, playback speed (`0.5x` / `1x` / `2x`), and `.mp4` download button.
-- [ ] Render timeline scrubber markers showing `Investigate`, `Follow`, and `SearchLost` segments.
-- [ ] Synchronize an `<svg>` overlay layer to `video.currentTime` (via `requestVideoFrameCallback` or `requestAnimationFrame`) to replay bounding boxes, track IDs, and `Known`/`Unknown` badges, with an "Overlays On/Off" toggle.
+- [ ] Render timeline scrubber markers showing `AvoidObstacle`, `Investigate`, `Follow`, and `SearchLost` segments.
+- [ ] Synchronize an `<svg>` overlay layer to `video.currentTime` (via `requestVideoFrameCallback` or `requestAnimationFrame`) to replay bounding boxes, track IDs, `Known`/`Unknown` badges, and depth-clearance alert state, with an "Overlays On/Off" toggle.
 - **Verification:**
   - Run `vitest` testing codec capability detection, binary search lookup of sidecar events by `currentTime`, and segment marker calculation.
   - Run Playwright E2E test loading a Phase 6 `.mdat`/`.meta` clip in `ClipPlayer`: assert `<video>` reaches `readyState >= 2`, scrubbing triggers a `206` range request, and the `<svg>` bounding box updates to match the frame's sidecar entry.
@@ -361,7 +393,7 @@ flowchart LR
 
 ### Phase 8.1 — Alert Event Bus, Deduplication & Cooldown Engine (`core/crates/server/src/alerts/`)
 - [ ] Decouple alert emission from the FSM/watchdogs via a bounded async `tokio::sync::mpsc` event bus so network calls never block flight control.
-- [ ] Support typed alert triggers: `UnknownFollowStarted`, `WatchdogMlTimeout`, `WatchdogVideoStall`, and `FlightTimerWarning`.
+- [ ] Support typed alert triggers: `UnknownFollowStarted`, `ObstacleAvoidTrapped`, `WatchdogMlTimeout`, `WatchdogVideoStall`, and `FlightTimerWarning`.
 - [ ] Implement per-channel cooldown windows (`cooldown_s`) and per-track deduplication (avoid repeat alerts when the same `track_id` flickers or re-locks during a single encounter).
 - **Verification:**
   - Run `cargo test -p server -- alerts::engine`: fire 5 rapid `UnknownFollowStarted` events for the same `track_id` and 3 events within `cooldown_s` → assert exactly 1 dispatch passes; advance simulated clock past cooldown for a new `track_id` → assert dispatch fires.
@@ -433,22 +465,24 @@ flowchart LR
 
 ---
 
-## Phase 10 — ArUco Visual-Marker Waypoint Patrol
+## Phase 10 — Outdoor ArUco Visual-Anchor Waypoint Patrol
 
-**Milestone Goal:** Enable drift-free multi-point indoor patrol without GPS using printed ArUco visual markers, with seamless preemption when an `Unknown` person is detected.
+**Milestone Goal:** Enable drift-free multi-point outdoor patrol without GPS using weatherproof printed ArUco visual anchors (mounted on fence posts, garage walls, or porch columns), with continuous monocular depth obstacle avoidance along every transit leg and seamless preemption when an `Unknown` person is detected.
 
 ### Phase 10.1 — ArUco Marker Detection & Pose Estimation (`server/` + `core/proto/vision.proto`)
-- [ ] Enable `detect_aruco` in `core/proto/vision.proto` and implement `cv2.aruco` detection in `server/` returning marker IDs, normalized centers, bounding area, and estimated distance/yaw offset.
+- [ ] Enable `detect_aruco` in `core/proto/vision.proto` and implement `cv2.aruco` detection in `server/` returning marker IDs, normalized centers, bounding area, and estimated distance/yaw offset (also usable as a known-size metric anchor to calibrate monocular depth scale).
 - **Verification:**
   - Run `pytest` on a printed ArUco marker fixture video (multiple marker IDs at near/mid/far distances): assert 100% ID accuracy and monotonic distance estimates without degrading person-detection FPS below `15 FPS`.
 
-### Phase 10.2 — Waypoint Visual Servoing, Marker-Loss Handling & Preemption (`core/crates/drone-core`)
-- [ ] Implement visual servoing to fly ordered waypoint loops (`A → B → C → A`): yaw-scan for next marker ID, center marker, advance until target size/distance threshold, then step to the next waypoint.
+### Phase 10.2 — Depth-Guarded Waypoint Visual Servoing, Marker-Loss Handling & Preemption (`core/crates/drone-core`)
+- [ ] Implement visual servoing to fly ordered waypoint loops (`A → B → C → A`): yaw-scan for next marker ID, center marker, advance under the Phase 5.3 **Depth Obstacle Shield** until target size/distance threshold, then step to the next waypoint.
+- [ ] Steer cleanly around newly placed yard obstacles (parked car, trash bin, tree branch) obstructing a waypoint leg via `AvoidObstacle`, then re-acquire the target marker and continue.
 - [ ] Handle marker occlusion/loss gracefully (hover + slow search sweep, then safe hover/land if marker cannot be re-acquired within timeout).
 - [ ] Ensure `Unknown` person detection preempts waypoint navigation immediately into `Investigate`/`Follow` and resumes the interrupted waypoint leg once `SearchLost` returns to `Patrol`.
 - **Verification:**
   - Run `drone-sim` integration tests:
     - Complete `A → B → C → A` loop asserting ordered waypoint arrival without overshooting safe speed clamps.
+    - Place an obstacle on leg `A → B` → assert `AvoidObstacle` detours cleanly and re-acquires `B`.
     - Inject an `Unknown` person mid-leg `B → C` → assert immediate preemption into `Follow` and clean resumption toward `C` after the person leaves.
     - Remove marker `C` mid-leg → assert marker-lost search timeout transitions safely to hover/land.
 
@@ -459,28 +493,28 @@ flowchart LR
   - Run `cargo test -p storage -- patrol_zones` and Playwright E2E test creating a 3-marker route in `web/`, verifying persistence across reload, and confirming marker `<svg>` overlays + active waypoint badge update from telemetry.
 
 ### Phase 10 E2E Verification & Required Evidence
-- **E2E Scenario:** Configure a 3-marker ArUco route (`A → B → C`) in `web/`. Run the waypoint patrol (simulator + indoor Loiley X69 flight with printed markers on walls/stands): fly `A → B`, have an `Unknown` person walk across leg `B → C` (triggering `Follow`, Phase 6 recording, Phase 8 alert, and Phase 9 incident log entry), then step away so the drone resumes and reaches `C` and loops back to `A`.
+- **E2E Scenario:** Configure a 3-marker ArUco route (`A → B → C`) in `web/`. Run the waypoint patrol (outdoor yard `sim:scene` + calm-wind outdoor Loiley X69 flight with weatherproof markers on yard posts/stands): fly `A → B` around a yard obstacle, have an `Unknown` person walk across leg `B → C` (triggering `Follow`, Phase 6 recording, Phase 8 alert, and Phase 9 incident log entry), then step away so the drone resumes and reaches `C` and loops back to `A`.
 - **Pass Thresholds:**
-  - Drone navigates `A → B → C → A` in exact configured order with zero manual stick intervention.
+  - Drone navigates `A → B → C → A` in exact configured order with zero obstacle collisions and zero manual stick intervention.
   - Mid-leg `Unknown` detection preempts within `< 200 ms`, records/alerts cleanly, and resumes the remaining leg automatically.
 - **Required Evidence (`docs/evidence/phase-10/`):**
-  - `aruco_eval_results.txt` — `pytest` ArUco accuracy/latency + `drone-sim` waypoint/preemption test output.
-  - `waypoint_trace.csv` — timestamped log of active target marker ID, marker distance/error, FSM state transitions, and preemption/resume timestamps.
-  - `phase10_aruco_patrol_demo.mp4` — recording of the full `A → B → C → A` ArUco loop with mid-leg `Unknown` follow preemption and resumption.
+  - `aruco_eval_results.txt` — `pytest` ArUco accuracy/latency + `drone-sim` waypoint/obstacle/preemption test output.
+  - `waypoint_trace.csv` — timestamped log of active target marker ID, marker distance/error, 5-sector depth clearances, FSM state transitions, and preemption/resume timestamps.
+  - `phase10_aruco_patrol_demo.mp4` — recording of the full `A → B → C → A` ArUco loop with obstacle detour and mid-leg `Unknown` follow preemption/resumption.
 
 ---
 
 ## Phase 11 — Production Hardening (OpenVINO Model Server)
 
-**Milestone Goal:** Switch ML inference from local dev CPU models to **OpenVINO Model Server (`openvino/model_server`)** for production throughput on Intel CPU/iGPU/NPU, package `core/`, `server/`, `ovms`, and `web/` for repeatable single-command deployment, add optional operator authentication and diagnostics, and prove resilience under faults and sustained operation.
+**Milestone Goal:** Switch ML inference from local dev CPU models to **OpenVINO Model Server (`openvino/model_server`)** for production throughput on Intel CPU/iGPU/NPU (enabling full-rate simultaneous YOLO + Depth Anything V2 + SCRFD + ArcFace), package `core/`, `server/`, `ovms`, and `web/` for repeatable single-command deployment, add optional operator authentication and diagnostics, and prove resilience under faults and sustained operation.
 
 ### Phase 11.1 — OpenVINO IR Model Export & OVMS Integration (`server/` + `ovms/`)
-- [ ] Add reproducible model-export scripts converting **YOLO**, **SCRFD**, and **ArcFace** into **OpenVINO IR** (`.xml` + `.bin`, FP16/INT8) arranged in an OVMS model repository (`models/<model_name>/1/` + `config.json`).
+- [ ] Add reproducible model-export scripts converting **Depth Anything V2 Small**, **YOLO**, **SCRFD**, and **ArcFace** into **OpenVINO IR** (`.xml` + `.bin`, FP16/INT8) arranged in an OVMS model repository (`models/<model_name>/1/` + `config.json`).
 - [ ] Implement `OvmsKServeBackend` (`ML_BACKEND=ovms`) in `server/` using the KServe v2 gRPC client (`tritonclient.grpc` talking to `openvino/model_server` on `:9000`) as a drop-in swap for `LocalCpuBackend` with zero changes to `core/` or `web/`.
 - [ ] Support Intel iGPU/NPU acceleration via `openvino/model_server:latest-gpu` (`--device /dev/dri`) with automatic CPU (`AUTO` / `CPU`) fallback.
 - **Verification:**
-  - Run parity test suite (`pytest` against live OVMS container): assert bounding-box IoU $\ge 0.95$ and ArcFace cosine-similarity delta $\le 0.01$ between `ML_BACKEND=local_cpu` and `ML_BACKEND=ovms`.
-  - Benchmark `AnalyzeFrame` p50/p95 latency under `ML_BACKEND=ovms` vs `ML_BACKEND=local_cpu` and confirm improved throughput/lower CPU load.
+  - Run parity test suite (`pytest` against live OVMS container): assert YOLO bounding-box IoU $\ge 0.95$, ArcFace cosine-similarity delta $\le 0.01$, and Depth Anything V2 5-sector clearance relative error $\le 10\%$ with 100% `BLOCKED` alert agreement between `ML_BACKEND=local_cpu` and `ML_BACKEND=ovms`.
+  - Benchmark `AnalyzeFrame` p50/p95 latency under `ML_BACKEND=ovms` vs `ML_BACKEND=local_cpu` and confirm full-rate simultaneous person + depth throughput with lower CPU load.
 
 ### Phase 11.2 — Unified Packaging, Supervision & Optional Operator Auth
 - [ ] Build production static assets for `web/` (served directly by `core/` or reverse proxy) and provide a unified Linux launcher (`justfile` / `docker-compose` / `systemd` unit files) supervising `core/`, `server/`, and `ovms` (mounting `/dev/dri` when Intel iGPU is available).
@@ -492,7 +526,7 @@ flowchart LR
   - Boot with invalid config (missing model repository / bad port) → assert fast fail with clear diagnostic exit message.
 
 ### Phase 11.3 — Observability, Structured Logging & Diagnostics Panel (`core/` + `server/` + `web/`)
-- [ ] Expose `/health` (liveness/readiness across `core/`, UDS gRPC `server/`, OVMS `/v2/health/ready`, SQLite, and `retina` video ingest) and `/metrics` (25 Hz RC tick jitter p50/p99, video FPS, ML inference p95, active `ML_BACKEND`, active WS clients, clip disk usage, RSS memory).
+- [ ] Expose `/health` (liveness/readiness across `core/`, UDS gRPC `server/`, OVMS `/v2/health/ready`, SQLite, and `retina` video ingest) and `/metrics` (25 Hz RC tick jitter p50/p99, video FPS, ML & depth inference p95, active `ML_BACKEND`, active WS clients, clip disk usage, RSS memory).
 - [ ] Configure structured JSON log rotation so logs never fill disk during long runs.
 - [ ] Add a **System Diagnostics** panel in `web/` displaying live health checks (including OVMS readiness), latency/jitter sparklines, and storage headroom.
 - **Verification:**
@@ -501,21 +535,21 @@ flowchart LR
 
 ### Phase 11.4 — Fault-Injection, Soak Testing & Recovery Validation
 - [ ] Build an automated chaos & soak test harness exercising:
-  - `kill -9` on `server/` or `ovms` mid-patrol → `core/` enters safe hover within `500 ms`, supervisor restarts the crashed service, and inference resumes automatically within `15 s`.
+  - `kill -9` on `server/` or `ovms` mid-patrol → `core/` enters safe hover within `500 ms` (both ML heartbeat and depth-stale shield trigger), supervisor restarts the crashed service, and inference resumes automatically within `15 s`.
   - Simulated RTSP network drop (`5 s` blackout) → hover + `retina` automatic reconnect without manual restart.
-  - 30-minute continuous simulator patrol (`ML_BACKEND=ovms`) + periodic `Unknown` recording/alert soak test monitoring RSS memory, file descriptors, SQLite WAL size, and RC loop jitter.
+  - 30-minute continuous outdoor-yard simulator patrol (`ML_BACKEND=ovms`) + periodic obstacles & `Unknown` recording/alert soak test monitoring RSS memory, file descriptors, SQLite WAL size, and RC loop jitter.
 - **Verification:**
   - Assert zero unhandled panics/crashes, flat RSS memory & open FD count over 30 minutes, RC jitter p99 `< 5 ms`, and 100% automatic recovery across all injected faults.
 
 ### Phase 11 E2E Verification & Required Evidence
-- **E2E Scenario:** Cold-boot the full production bundle (`core/` + `server/` + `ovms` + built `web/`) via the single launcher with `ML_BACKEND=ovms` and Argon2 auth enabled. Log in via `web/`, run a 30-minute continuous soak session with periodic `Unknown` events (recording + alerts + incident log), then inject three live faults mid-run: (1) `kill -9` on `ovms`, (2) `kill -9` on `server/`, and (3) `5 s` RTSP drop, verifying live Diagnostics updates and automatic recovery without operator intervention.
+- **E2E Scenario:** Cold-boot the full production bundle (`core/` + `server/` + `ovms` + built `web/`) via the single launcher with `ML_BACKEND=ovms` and Argon2 auth enabled. Log in via `web/`, run a 30-minute continuous soak session with periodic obstacles and `Unknown` events (recording + alerts + incident log), then inject three live faults mid-run: (1) `kill -9` on `ovms`, (2) `kill -9` on `server/`, and (3) `5 s` RTSP drop, verifying live Diagnostics updates and automatic recovery without operator intervention.
 - **Pass Thresholds:**
   - Cold start reaches `200 OK` on `/health` (including OVMS ready) in `< 20 s`; unauthenticated requests are rejected with `401`.
-  - OVMS matches dev CPU accuracy (IoU $\ge 0.95$, ArcFace delta $\le 0.01$) with lower p95 latency.
+  - OVMS matches dev CPU accuracy (YOLO IoU $\ge 0.95$, ArcFace delta $\le 0.01$, Depth clearance error $\le 10\%$ & 100% `BLOCKED` agreement) with lower p95 latency.
   - 30-minute soak maintains RC loop jitter p99 `< 5 ms`, steady FPS, and `< 5%` RSS memory drift after warmup.
   - All injected faults trigger safe hover within watchdog limits and self-heal within `15 s`.
 - **Required Evidence (`docs/evidence/phase-11/`):**
-  - `ovms_parity_and_bench.json` — dev CPU vs prod OVMS accuracy parity and p50/p95 latency comparison.
+  - `ovms_parity_and_bench.json` — dev CPU vs prod OVMS accuracy parity (YOLO, SCRFD/ArcFace, Depth Anything V2) and p50/p95 latency comparison.
   - `cold_start_and_recovery_log.txt` — combined launcher logs proving `< 20 s` cold start, `ovms`/`server/` `kill -9` restart recovery, and RTSP reconnect.
   - `soak_30min_metrics.json` (plus RSS/FD/jitter summary) — time-series snapshot proving zero leaks and `< 5 ms` RC jitter over 30 minutes.
   - `phase11_diagnostics_recovery.png` (or `.mp4`) — `web/` login + Diagnostics view showing OVMS status, fault detection, and return to healthy green state.
@@ -526,11 +560,13 @@ flowchart LR
 
 | Risk | Likelihood | Impact | Mitigation |
 | :--- | :---: | :---: | :--- |
-| **Brushed motor wear / battery sag on X69** | High | Medium | Enforce conservative 5-min flight-time watchdog (Phase 2.4); run 80% of development and regression tests in `drone-sim` (Phase 1.2); keep spare X69 motor/battery packs for live indoor flights. |
-| **Optical-flow drift in low light or featureless floors** | High | High | Require well-lit test area / textured floor; keep Phase 5 patrol hover-and-scan; add ArUco visual anchoring in Phase 10.1–10.2. |
+| **Monocular depth scale drift or missed thin obstacles (wires, bare branches, glass)** | High | High | Use Depth Anything V2 Metric Outdoor Small + near-quantile 5-sector pooling + temporal EMA + conservative `BLOCKED` margin (`1.3 m`) + pre-flight visual site check; optionally anchor scale against detected person heights and ArUco markers (Phases 3.4, 5.3, 10.1). |
+| **Outdoor wind gusts, bright sun glare, or high-altitude optical-flow loss** | High | High | Restrict outdoor X69 flight to calm/light breeze (`< 3–4 m/s`) and low altitude (`1.5–4 m` over textured ground); require ground-only gyro calibration before takeoff; fail-safe depth washout (`OBSTACLE_UNKNOWN`) to hover; test under `x69_outdoor_breeze` in `sim:scene` (Phases 3.4, 5.1, 5.3). |
+| **Forward-only camera blind spots (rear/lateral collision during retreat or sideways drift)** | Medium | High | Disable autonomous lateral roll, cap autonomous backward retreat to tiny bounded pulses (`<= 0.15`), prefer yaw-in-place toward open forward view in `AvoidObstacle`, and clamp forward pitch whenever camera tilt is steeply downward (Phase 5.3). |
+| **Brushed motor wear / battery sag on X69** | High | Medium | Enforce conservative 5-min flight-time watchdog (Phase 2.4); run 80%+ of development and regression tests in `drone-sim` (Phase 1.2); keep spare X69 motor/battery packs for live outdoor flights. |
 | **Person walks away (back of head only, no face visible)** | High | Medium | Track-level `Pending → Unknown` timeout (`T_verify`) ensures unverified people aren't ignored indefinitely; sticky `Known` per `track_id` avoids re-flagging known people who turn around (Phase 4.2). |
-| **Unverified X69 one-shot RC flags (`takeoff`/`land`)** | Medium | High | Explicitly gated as Phase 2.2 live packet-capture verification before enabling autonomous flight. |
-| **CPU inference latency spikes during dev or OVMS outage in prod** | Medium | High | Strict process isolation (`core/` ↔ `server/` UDS gRPC), latest-frame drop slot, `500 ms` Rust inference watchdog that forces safe hover (Phase 3.1), and OpenVINO IR acceleration via OVMS in production (Phase 11.1). |
+| **Unverified X69 one-shot RC flags (`takeoff`/`land`/`calibrate`)** | Medium | High | Explicitly gated as Phase 2.2 live packet-capture verification before enabling autonomous flight. |
+| **CPU inference latency spikes during dev or OVMS outage in prod** | Medium | High | Strict process isolation (`core/` ↔ `server/` UDS gRPC), latest-frame drop slot, configurable CPU depth frame striding, `500 ms` Rust inference + depth-stale watchdogs that force safe hover (Phases 3.1, 5.3), and OpenVINO IR acceleration via OVMS in production (Phase 11.1). |
 | **Browser HEVC incompatibility on Linux** | Medium | Medium | Detect browser codec support in `ClipPlayer` and automatically request `?codec=h264` on-the-fly `h264_vaapi`/`libx264` fallback from `core/crates/media-ffi` (Phase 7.1 & 7.3). |
 | **Disk exhaustion or corrupt recordings on crash/E-Stop** | Medium | Medium | SentryShot-style crash-safe `.mdat`/`.meta` continuous writes (partial trailing sample truncation) and configurable FIFO disk quota eviction (Phase 6.2–6.3). |
 | **Alert spam or slow external webhooks blocking flight** | Medium | Medium | Decoupled async alert bus with per-track deduplication, per-channel cooldowns, and bounded retries (Phase 8.1–8.2). |
