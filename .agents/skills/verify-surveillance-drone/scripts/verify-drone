@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
+CORE_DIR="${REPO_ROOT}/core"
+CURRENT_LINK="/tmp/verify-surveillance-drone-current"
+
+die() {
+  echo "[verify-drone] ERROR: $*" >&2
+  exit 1
+}
+
+require_active_run() {
+  if [[ ! -L "${CURRENT_LINK}" ]] || [[ ! -d "${CURRENT_LINK}" ]]; then
+    die "no active verification run; run 'verify-drone launch' first"
+  fi
+  RUN_DIR="$(readlink -f "${CURRENT_LINK}")"
+  [[ -f "${RUN_DIR}/run.env" ]] || die "missing run manifest at ${RUN_DIR}/run.env"
+  # shellcheck disable=SC1090
+  source "${RUN_DIR}/run.env"
+}
+
+cmd_launch() {
+  local drone_type="${DRONE_TYPE:-sim}"
+  if [[ "${drone_type}" == "x69_lg" ]] && [[ "${ALLOW_HARDWARE_X69:-0}" != "1" ]]; then
+    die "refusing DRONE_TYPE=x69_lg without ALLOW_HARDWARE_X69=1 (hardware safety interlock)"
+  fi
+  if [[ "${drone_type}" != "sim" ]] && [[ "${drone_type}" != "x69_lg" ]]; then
+    die "unsupported DRONE_TYPE='${drone_type}' (expected 'sim' or 'x69_lg')"
+  fi
+
+  if [[ -L "${CURRENT_LINK}" ]]; then
+    echo "[verify-drone] existing run link found; cleaning up previous run first"
+    cmd_cleanup
+  fi
+
+  local run_id
+  run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  local run_dir
+  run_dir="$(mktemp -d "/tmp/verify-surveillance-drone-${run_id}.XXXXXX")"
+  local data_dir="${run_dir}/data"
+  mkdir -p "${data_dir}"
+  : > "${run_dir}/.pids"
+
+  cat > "${run_dir}/run.env" <<EOF
+RUN_ID=${run_id}
+RUN_DIR=${run_dir}
+DATA_DIR=${data_dir}
+DRONE_TYPE=${drone_type}
+ML_BACKEND=none
+PHASE=1.1
+EOF
+
+  ln -sfn "${run_dir}" "${CURRENT_LINK}"
+
+  echo "[verify-drone] building core/ workspace (run_id=${run_id}, DRONE_TYPE=${drone_type}, DATA_DIR=${data_dir})"
+  (cd "${CORE_DIR}" && cargo build --workspace)
+
+  [[ -x "${CORE_DIR}/target/debug/server" ]] || die "expected binary missing: ${CORE_DIR}/target/debug/server"
+  echo "[verify-drone] launch ready: ${run_dir}"
+}
+
+cmd_doctor() {
+  require_active_run
+
+  [[ "${DATA_DIR}" == /tmp/* ]] || die "DATA_DIR is not isolated under /tmp: ${DATA_DIR}"
+  [[ -d "${DATA_DIR}" ]] || die "DATA_DIR does not exist: ${DATA_DIR}"
+
+  if [[ -f "${RUN_DIR}/.pids" ]]; then
+    while IFS= read -r pid; do
+      [[ -z "${pid}" ]] && continue
+      kill -0 "${pid}" 2>/dev/null || die "recorded PID ${pid} is not alive"
+    done < "${RUN_DIR}/.pids"
+  fi
+
+  command -v rustc >/dev/null || die "rustc not found on PATH"
+  command -v cargo >/dev/null || die "cargo not found on PATH"
+  cargo clippy --version >/dev/null 2>&1 || die "cargo-clippy not installed"
+  cargo fmt --version >/dev/null 2>&1 || die "cargo-fmt not installed"
+  [[ -x "${CORE_DIR}/target/debug/server" ]] || die "server binary not built: ${CORE_DIR}/target/debug/server"
+
+  echo "[verify-drone] doctor OK"
+  echo "  run_id:     ${RUN_ID}"
+  echo "  phase:      ${PHASE}"
+  echo "  drone_type: ${DRONE_TYPE}"
+  echo "  ml_backend: ${ML_BACKEND}"
+  echo "  data_dir:   ${DATA_DIR}"
+  echo "  server_bin: ${CORE_DIR}/target/debug/server"
+  echo "  rustc:      $(rustc --version)"
+}
+
+drive_core_flight_controls() {
+  local out_file="$1/core_flight_controls.txt"
+  echo "[verify-drone] driving core-flight-controls -> ${out_file}"
+  {
+    echo "# core-flight-controls verification"
+    echo "# run_id=${RUN_ID} drone_type=${DRONE_TYPE} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo
+    echo "$ cargo test -p drone-core control::tests -- --nocapture"
+    (cd "${CORE_DIR}" && cargo test -p drone-core control::tests -- --nocapture)
+  } 2>&1 | tee "${out_file}"
+}
+
+drive_hardware_abstraction_traits() {
+  local out_file="$1/hardware_abstraction_traits.txt"
+  echo "[verify-drone] driving hardware-abstraction-traits -> ${out_file}"
+  {
+    echo "# hardware-abstraction-traits & workspace verification"
+    echo "# run_id=${RUN_ID} drone_type=${DRONE_TYPE} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo
+    echo "$ cargo test --workspace"
+    (cd "${CORE_DIR}" && cargo test --workspace)
+    echo
+    echo "$ cargo clippy --workspace --all-targets -- -D warnings"
+    (cd "${CORE_DIR}" && cargo clippy --workspace --all-targets -- -D warnings)
+    echo
+    echo "$ cargo fmt --all -- --check"
+    (cd "${CORE_DIR}" && cargo fmt --all -- --check)
+    echo
+    echo "$ DATA_DIR=${DATA_DIR} DRONE_TYPE=${DRONE_TYPE} ${CORE_DIR}/target/debug/server"
+    DATA_DIR="${DATA_DIR}" DRONE_TYPE="${DRONE_TYPE}" "${CORE_DIR}/target/debug/server"
+  } 2>&1 | tee "${out_file}"
+}
+
+cmd_drive() {
+  require_active_run
+
+  local feature="${1:-}"
+  shift || true
+  [[ -n "${feature}" ]] || die "usage: verify-drone drive <core-flight-controls|hardware-abstraction-traits|all> [--evidence-dir <dir>]"
+
+  local evidence_dir="${REPO_ROOT}/docs/evidence/phase-1.1"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --evidence-dir)
+        shift
+        [[ $# -gt 0 ]] || die "--evidence-dir requires a path"
+        if [[ "$1" = /* ]]; then
+          evidence_dir="$1"
+        else
+          evidence_dir="${REPO_ROOT}/$1"
+        fi
+        shift
+        ;;
+      *)
+        die "unknown argument: $1"
+        ;;
+    esac
+  done
+
+  mkdir -p "${evidence_dir}"
+
+  case "${feature}" in
+    core-flight-controls)
+      drive_core_flight_controls "${evidence_dir}"
+      ;;
+    hardware-abstraction-traits)
+      drive_hardware_abstraction_traits "${evidence_dir}"
+      ;;
+    all)
+      drive_core_flight_controls "${evidence_dir}"
+      drive_hardware_abstraction_traits "${evidence_dir}"
+      ;;
+    *)
+      die "unknown feature '${feature}' (expected core-flight-controls, hardware-abstraction-traits, or all)"
+      ;;
+  esac
+}
+
+cmd_cleanup() {
+  if [[ ! -L "${CURRENT_LINK}" ]]; then
+    echo "[verify-drone] no active run to clean up"
+    return 0
+  fi
+
+  local run_dir
+  run_dir="$(readlink -f "${CURRENT_LINK}" || true)"
+
+  if [[ -n "${run_dir}" ]] && [[ -f "${run_dir}/.pids" ]]; then
+    while IFS= read -r pid; do
+      [[ -z "${pid}" ]] && continue
+      if kill -0 "${pid}" 2>/dev/null; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        sleep 0.2
+        kill -KILL "${pid}" 2>/dev/null || true
+      fi
+    done < "${run_dir}/.pids"
+  fi
+
+  rm -f "${CURRENT_LINK}"
+
+  if [[ -n "${run_dir}" ]] && [[ "${run_dir}" == /tmp/verify-surveillance-drone-* ]] && [[ -d "${run_dir}" ]]; then
+    rm -rf "${run_dir}"
+    echo "[verify-drone] cleaned up ${run_dir}"
+  else
+    echo "[verify-drone] cleaned up active link"
+  fi
+}
+
+usage() {
+  cat <<EOF
+Usage: verify-drone <command>
+
+Commands:
+  launch                                     Build core/ and initialize an isolated verification run
+  doctor                                     Read-only health check of active verification run
+  drive <feature|all> [--evidence-dir DIR]   Drive mapped feature(s) and capture evidence
+  cleanup                                    Stop recorded PIDs and delete temp DATA_DIR (keeps docs/evidence/)
+EOF
+}
+
+case "${1:-}" in
+  launch)
+    shift
+    cmd_launch "$@"
+    ;;
+  doctor)
+    shift
+    cmd_doctor "$@"
+    ;;
+  drive)
+    shift
+    cmd_drive "$@"
+    ;;
+  cleanup)
+    shift
+    cmd_cleanup "$@"
+    ;;
+  -h|--help|"")
+    usage
+    ;;
+  *)
+    die "unknown command '${1}' (run 'verify-drone --help')"
+    ;;
+esac

@@ -1,0 +1,20 @@
+# core-flight-controls verification
+# run_id=20261128T165004Z-35501 drone_type=sim timestamp=2026-11-28T16:50:05Z
+
+$ cargo test -p drone-core control::tests -- --nocapture
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running unittests src/lib.rs (target/debug/build/drone-core/cb87beb91cec60cc/out/drone_core-cb87beb91cec60cc)
+
+running 9 tests
+test control::tests::axis_clamping_limits_autonomous_outputs ... ok
+test control::tests::deadzone_zeroes_small_inputs_and_preserves_larger_ones ... ok
+test control::tests::flight_command_estop_forces_neutral_effective_axes ... ok
+test control::tests::sanitize_axis_clamps_out_of_range_and_zeroes_non_finite ... ok
+test control::tests::speed_tier_bounds_stay_in_0_to_2 ... ok
+test control::tests::camera_tilt_state_stays_in_0_1_2 ... ok
+test control::tests::speed_tiers_scale_roll_and_pitch_only ... ok
+test control::tests::stick_axes_deserialize_clamps_malformed_inputs ... ok
+test control::tests::stick_axes_new_enforces_bounds_and_nan_safety ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
