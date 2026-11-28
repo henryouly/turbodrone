@@ -173,3 +173,7 @@ backend/dumps_*/
 dumps_x69/
 dumps_*/
 **/offline_frames/
+
+# Playwright artifacts
+test-results/
+playwright-report/

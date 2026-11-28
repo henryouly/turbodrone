@@ -1,9 +1,14 @@
-//! Virtual drone simulator crate (`SimulatorTransport` and simulated `VideoSource`).
-//!
-//! Full kinematic simulation and fixture/webcam video sources are implemented in Phase 1.2.
+//! Virtual drone simulator crate (`SimulatorTransport` and simulated `VideoSource`s).
+
+pub mod transport;
+pub mod video;
 
 pub use drone_core::{
     CameraTiltState, FlightCommand, FlightTransport, SpeedTier, StickAxes, VideoSource,
+};
+pub use transport::{SimDroneState, SimPhysicsConfig, SimulatorTransport};
+pub use video::{
+    Mp4VideoConfig, Mp4VideoSource, SyntheticVideoSource, WebcamVideoConfig, WebcamVideoSource,
 };
 
 #[cfg(test)]

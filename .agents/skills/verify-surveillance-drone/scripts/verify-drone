@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 CORE_DIR="${REPO_ROOT}/core"
+WEB_DIR="${REPO_ROOT}/web"
 CURRENT_LINK="/tmp/verify-surveillance-drone-current"
 
 die() {
@@ -19,6 +20,10 @@ require_active_run() {
   [[ -f "${RUN_DIR}/run.env" ]] || die "missing run manifest at ${RUN_DIR}/run.env"
   # shellcheck disable=SC1090
   source "${RUN_DIR}/run.env"
+}
+
+pick_free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
 
 cmd_launch() {
@@ -43,22 +48,70 @@ cmd_launch() {
   mkdir -p "${data_dir}"
   : > "${run_dir}/.pids"
 
+  local http_port="${HTTP_PORT:-$(pick_free_port)}"
+  local mp4_path="${SIM_MP4_PATH:-${REPO_ROOT}/tests/fixtures/sim_test_10s.mp4}"
+  [[ -f "${mp4_path}" ]] || die "missing MP4 fixture: ${mp4_path}"
+
   cat > "${run_dir}/run.env" <<EOF
 RUN_ID=${run_id}
 RUN_DIR=${run_dir}
 DATA_DIR=${data_dir}
 DRONE_TYPE=${drone_type}
 ML_BACKEND=none
-PHASE=1.1
+HTTP_HOST=127.0.0.1
+HTTP_PORT=${http_port}
+BASE_URL=http://127.0.0.1:${http_port}
+SIM_MP4_PATH=${mp4_path}
+PHASE=1
 EOF
 
   ln -sfn "${run_dir}" "${CURRENT_LINK}"
 
-  echo "[verify-drone] building core/ workspace (run_id=${run_id}, DRONE_TYPE=${drone_type}, DATA_DIR=${data_dir})"
+  echo "[verify-drone] building core/ workspace and web/ console (run_id=${run_id})"
   (cd "${CORE_DIR}" && cargo build --workspace)
+  (cd "${WEB_DIR}" && npm run build)
 
   [[ -x "${CORE_DIR}/target/debug/server" ]] || die "expected binary missing: ${CORE_DIR}/target/debug/server"
-  echo "[verify-drone] launch ready: ${run_dir}"
+  [[ -f "${WEB_DIR}/dist/index.html" ]] || die "expected web build missing: ${WEB_DIR}/dist/index.html"
+
+  echo "[verify-drone] launching isolated core/ server at http://127.0.0.1:${http_port}"
+  DRONE_TYPE="${drone_type}" \
+    HTTP_HOST="127.0.0.1" \
+    HTTP_PORT="${http_port}" \
+    DATA_DIR="${data_dir}" \
+    SIM_VIDEO_MODE="mp4" \
+    SIM_MP4_PATH="${mp4_path}" \
+    STATIC_DIR="${WEB_DIR}/dist" \
+    "${CORE_DIR}/target/debug/server" > "${run_dir}/server.log" 2>&1 &
+  local server_pid=$!
+  echo "${server_pid}" >> "${run_dir}/.pids"
+
+  # Operational readiness: wait for /health == 200 with connected=true, video_running=true, frame_id>=5.
+  local ready=0
+  for _ in $(seq 1 40); do
+    if ! kill -0 "${server_pid}" 2>/dev/null; then
+      cat "${run_dir}/server.log" >&2 || true
+      cmd_cleanup
+      die "server exited prematurely during launch"
+    fi
+    if curl -sf "http://127.0.0.1:${http_port}/health" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if d.get("status") == "ok" and d.get("connected") and d.get("video_running") and d.get("frame_id", 0) >= 5 else 1)
+' 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.25
+  done
+
+  if [[ "${ready}" != "1" ]]; then
+    cat "${run_dir}/server.log" >&2 || true
+    cmd_cleanup
+    die "server did not reach operational readiness within 10s"
+  fi
+
+  echo "[verify-drone] launch ready: ${run_dir} (${BASE_URL:-http://127.0.0.1:${http_port}})"
 }
 
 cmd_doctor() {
@@ -74,53 +127,73 @@ cmd_doctor() {
     done < "${RUN_DIR}/.pids"
   fi
 
-  command -v rustc >/dev/null || die "rustc not found on PATH"
-  command -v cargo >/dev/null || die "cargo not found on PATH"
-  cargo clippy --version >/dev/null 2>&1 || die "cargo-clippy not installed"
-  cargo fmt --version >/dev/null 2>&1 || die "cargo-fmt not installed"
-  [[ -x "${CORE_DIR}/target/debug/server" ]] || die "server binary not built: ${CORE_DIR}/target/debug/server"
+  local health_json
+  health_json="$(curl -sf "${BASE_URL}/health")" || die "GET ${BASE_URL}/health failed"
+  echo "${health_json}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("status") == "ok", d
+assert d.get("connected") is True, d
+assert d.get("video_running") is True, d
+assert d.get("frame_id", 0) >= 1, d
+' || die "/health payload did not pass readiness assertions: ${health_json}"
+
+  curl -sf "${BASE_URL}/" | grep -q "Surveillance Drone Console" || die "web/ UI index not served at ${BASE_URL}/"
 
   echo "[verify-drone] doctor OK"
   echo "  run_id:     ${RUN_ID}"
   echo "  phase:      ${PHASE}"
   echo "  drone_type: ${DRONE_TYPE}"
   echo "  ml_backend: ${ML_BACKEND}"
+  echo "  base_url:   ${BASE_URL}"
   echo "  data_dir:   ${DATA_DIR}"
-  echo "  server_bin: ${CORE_DIR}/target/debug/server"
-  echo "  rustc:      $(rustc --version)"
+  echo "  health:     ${health_json}"
 }
 
-drive_core_flight_controls() {
-  local out_file="$1/core_flight_controls.txt"
-  echo "[verify-drone] driving core-flight-controls -> ${out_file}"
-  {
-    echo "# core-flight-controls verification"
-    echo "# run_id=${RUN_ID} drone_type=${DRONE_TYPE} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo
-    echo "$ cargo test -p drone-core control::tests -- --nocapture"
-    (cd "${CORE_DIR}" && cargo test -p drone-core control::tests -- --nocapture)
-  } 2>&1 | tee "${out_file}"
+cmd_api() {
+  require_active_run
+  local method="${1:-GET}"
+  local path="${2:-/health}"
+  curl -sf -X "${method}" "${BASE_URL}${path}"
+  echo
 }
 
-drive_hardware_abstraction_traits() {
-  local out_file="$1/hardware_abstraction_traits.txt"
-  echo "[verify-drone] driving hardware-abstraction-traits -> ${out_file}"
+drive_phase1_e2e() {
+  local ev_dir="$1"
+  local test_out="${ev_dir}/test_results.txt"
+  local bench_out="${ev_dir}/sim_latency_fps.json"
+  local video_out="${ev_dir}/phase1_console_demo.mp4"
+
+  echo "[verify-drone] driving Phase 1 full test suite -> ${test_out}"
   {
-    echo "# hardware-abstraction-traits & workspace verification"
-    echo "# run_id=${RUN_ID} drone_type=${DRONE_TYPE} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "# Phase 1 Verification Suite Results"
+    echo "# run_id=${RUN_ID} drone_type=${DRONE_TYPE} base_url=${BASE_URL} timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo
-    echo "$ cargo test --workspace"
+    echo "=== 1. Rust Workspace Tests (cargo test --workspace) ==="
     (cd "${CORE_DIR}" && cargo test --workspace)
     echo
-    echo "$ cargo clippy --workspace --all-targets -- -D warnings"
-    (cd "${CORE_DIR}" && cargo clippy --workspace --all-targets -- -D warnings)
+    echo "=== 2. Rust Clippy & Format Check ==="
+    (cd "${CORE_DIR}" && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --check)
     echo
-    echo "$ cargo fmt --all -- --check"
-    (cd "${CORE_DIR}" && cargo fmt --all -- --check)
+    echo "=== 3. SolidJS Unit Tests & Typecheck (vitest + tsc) ==="
+    (cd "${WEB_DIR}" && npm test && npm run typecheck)
     echo
-    echo "$ DATA_DIR=${DATA_DIR} DRONE_TYPE=${DRONE_TYPE} ${CORE_DIR}/target/debug/server"
-    DATA_DIR="${DATA_DIR}" DRONE_TYPE="${DRONE_TYPE}" "${CORE_DIR}/target/debug/server"
-  } 2>&1 | tee "${out_file}"
+    echo "=== 4. Playwright E2E Spec (web/e2e/phase1.spec.ts) ==="
+    (cd "${WEB_DIR}" && E2E_BASE_URL="${BASE_URL}" npx playwright test e2e/phase1.spec.ts --reporter=list)
+  } 2>&1 | tee "${test_out}"
+
+  # Convert Playwright's recorded video to MP4 evidence.
+  local webm_file
+  webm_file="$(find "${WEB_DIR}/test-results" -name 'video.webm' -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)"
+  if [[ -n "${webm_file}" ]] && [[ -f "${webm_file}" ]]; then
+    ffmpeg -y -loglevel error -i "${webm_file}" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "${video_out}"
+    echo "[verify-drone] exported console demo video -> ${video_out}"
+  else
+    die "Playwright did not produce a video.webm recording under ${WEB_DIR}/test-results"
+  fi
+
+  echo "[verify-drone] running 60-second continuous simulator benchmark -> ${bench_out}"
+  node "${SCRIPT_DIR}/bench-60s.mjs" --base-url "${BASE_URL}" --out "${bench_out}" --duration-s "${BENCH_DURATION_S:-60}"
 }
 
 cmd_drive() {
@@ -128,9 +201,9 @@ cmd_drive() {
 
   local feature="${1:-}"
   shift || true
-  [[ -n "${feature}" ]] || die "usage: verify-drone drive <core-flight-controls|hardware-abstraction-traits|all> [--evidence-dir <dir>]"
+  [[ -n "${feature}" ]] || die "usage: verify-drone drive <phase1-e2e|all> [--evidence-dir <dir>]"
 
-  local evidence_dir="${REPO_ROOT}/docs/evidence/phase-1.1"
+  local evidence_dir="${REPO_ROOT}/docs/evidence/phase-1"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --evidence-dir)
@@ -152,18 +225,11 @@ cmd_drive() {
   mkdir -p "${evidence_dir}"
 
   case "${feature}" in
-    core-flight-controls)
-      drive_core_flight_controls "${evidence_dir}"
-      ;;
-    hardware-abstraction-traits)
-      drive_hardware_abstraction_traits "${evidence_dir}"
-      ;;
-    all)
-      drive_core_flight_controls "${evidence_dir}"
-      drive_hardware_abstraction_traits "${evidence_dir}"
+    phase1-e2e|all)
+      drive_phase1_e2e "${evidence_dir}"
       ;;
     *)
-      die "unknown feature '${feature}' (expected core-flight-controls, hardware-abstraction-traits, or all)"
+      die "unknown feature '${feature}' (expected phase1-e2e or all)"
       ;;
   esac
 }
@@ -182,8 +248,13 @@ cmd_cleanup() {
       [[ -z "${pid}" ]] && continue
       if kill -0 "${pid}" 2>/dev/null; then
         kill -TERM "${pid}" 2>/dev/null || true
-        sleep 0.2
-        kill -KILL "${pid}" 2>/dev/null || true
+        for _ in $(seq 1 15); do
+          kill -0 "${pid}" 2>/dev/null || break
+          sleep 0.1
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+          kill -KILL "${pid}" 2>/dev/null || true
+        fi
       fi
     done < "${run_dir}/.pids"
   fi
@@ -203,34 +274,20 @@ usage() {
 Usage: verify-drone <command>
 
 Commands:
-  launch                                     Build core/ and initialize an isolated verification run
-  doctor                                     Read-only health check of active verification run
-  drive <feature|all> [--evidence-dir DIR]   Drive mapped feature(s) and capture evidence
+  launch                                     Build core/ + web/ and launch isolated sim server
+  doctor                                     Read-only health check (PIDs, /health, web/ UI)
+  api <METHOD> <PATH>                        Issue an HTTP request against the active run
+  drive <phase1-e2e|all> [--evidence-dir D]  Run tests, Playwright E2E, demo MP4, and 60s FPS/latency benchmark
   cleanup                                    Stop recorded PIDs and delete temp DATA_DIR (keeps docs/evidence/)
 EOF
 }
 
 case "${1:-}" in
-  launch)
-    shift
-    cmd_launch "$@"
-    ;;
-  doctor)
-    shift
-    cmd_doctor "$@"
-    ;;
-  drive)
-    shift
-    cmd_drive "$@"
-    ;;
-  cleanup)
-    shift
-    cmd_cleanup "$@"
-    ;;
-  -h|--help|"")
-    usage
-    ;;
-  *)
-    die "unknown command '${1}' (run 'verify-drone --help')"
-    ;;
+  launch) shift; cmd_launch "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  api) shift; cmd_api "$@" ;;
+  drive) shift; cmd_drive "$@" ;;
+  cleanup) shift; cmd_cleanup "$@" ;;
+  -h|--help|"") usage ;;
+  *) die "unknown command '${1}' (run 'verify-drone --help')" ;;
 esac

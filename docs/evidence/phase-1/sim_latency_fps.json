@@ -1,0 +1,35 @@
+{
+  "timestamp_utc": "2026-11-28T17:30:53.809Z",
+  "base_url": "http://127.0.0.1:41057",
+  "duration_s": 60.03,
+  "frames_rendered": 1800,
+  "avg_canvas_fps": 29.98,
+  "min_1s_fps": 28,
+  "max_1s_fps": 31.81,
+  "server_encode_ms_p50": 7.02,
+  "server_encode_ms_p95": 14.18,
+  "control_to_hud_ms_p50": 35.71,
+  "control_to_hud_ms_p95": 44,
+  "estop_latency_ms": 2,
+  "console_error_count": 0,
+  "page_error_count": 0,
+  "ws_disconnect_count": 0,
+  "final_health": {
+    "status": "ok",
+    "drone_type": "sim",
+    "connected": true,
+    "video_running": true,
+    "frame_id": 2516,
+    "fps_video": 28.299246,
+    "encode_ms": 7.412918,
+    "tick_count": 2106,
+    "video_clients": 1
+  },
+  "thresholds": {
+    "fps_target": "25-30 FPS",
+    "latency_target_ms": 60,
+    "estop_target_ms": 40,
+    "max_errors": 0
+  },
+  "passed": true
+}

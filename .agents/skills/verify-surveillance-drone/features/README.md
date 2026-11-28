@@ -28,3 +28,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 - [Core flight controls](./core-flight-controls.md) covers normalized `StickAxes` clamping and `NaN`/`±Inf` sanitization, deadzones, roll/pitch-only `SpeedTier` scaling, bounded `CameraTiltState` `{0, 1, 2}`, and `FlightCommand::emergency_stop()` neutral enforcement (Phase 1.1).
 - [Hardware abstraction traits and workspace](./hardware-abstraction-traits.md) covers `FlightTransport` and `VideoSource` async trait object safety, `drone-sim` linkage, workspace clippy/fmt hygiene, and `server` binary smoke execution (Phase 1.1).
+- [Phase 1 simulator and operator console](./phase1-simulator-console.md) covers 720p MP4 `drone-sim` streaming, `/ws/video` dropping queue, SolidJS `<canvas>` playback, keyboard/gamepad controls, `Space` E-Stop (`<= 40 ms`), and 60-second FPS/latency stability (Phases 1.2–1.4).

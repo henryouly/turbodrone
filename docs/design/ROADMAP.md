@@ -40,15 +40,15 @@ flowchart LR
   - Verify edge cases in `drone-core`: NaN/out-of-range stick inputs clamp to `[-1.0, 1.0]`, deadzone zeroes small inputs, speed tiers scale roll/pitch only, and tilt state stays in `{0, 1, 2}`.
 
 ### Phase 1.2 — Virtual Drone Simulator (`core/crates/drone-sim`)
-- [ ] Implement a mock `VideoSource` reading from a local webcam or looped test MP4.
-- [ ] Implement `SimulatorTransport` simulating 2D/3D yaw, pitch, roll, hover altitude, and virtual camera tilt response.
+- [x] Implement a mock `VideoSource` reading from a local webcam or looped test MP4.
+- [x] Implement `SimulatorTransport` simulating 2D/3D yaw, pitch, roll, hover altitude, and virtual camera tilt response.
 - **Verification:**
   - Run `cargo test -p drone-sim`: feed a scripted sequence of takeoff → pitch forward → yaw right → tilt up → land and assert deterministic pose/heading/tilt updates.
   - Run a 10-second fixture MP4 playback test verifying monotonically increasing `frame_id` values and steady frame pacing without panics or leaks.
 
 ### Phase 1.3 — WebSocket Video & Control Hub (`core/crates/server`)
-- [ ] Stand up `axum` server with `/ws/video` (binary `[u64 frame_id][JPEG bytes]`, size-2 dropping queue per client), `/ws/telemetry` (JSON), and `/ws/control` (JSON).
-- [ ] Wire `turbojpeg` frame encoding and a deterministic control loop driving `SimulatorTransport`.
+- [x] Stand up `axum` server with `/ws/video` (binary `[u64 frame_id][JPEG bytes]`, size-2 dropping queue per client), `/ws/telemetry` (JSON), and `/ws/control` (JSON).
+- [x] Wire `turbojpeg` frame encoding and a deterministic control loop driving `SimulatorTransport`.
 - **Verification:**
   - Run an automated Rust integration test (`cargo test -p server --test ws_hub`) connecting 2 concurrent WS clients:
     - Confirm binary `/ws/video` messages start with valid 8-byte big-endian `frame_id` followed by JPEG SOI (`0xFF 0xD8`) and EOI (`0xFF 0xD9`).
@@ -56,9 +56,9 @@ flowchart LR
     - Send `/ws/control` axis payloads and assert `/ws/telemetry` reflects updated virtual drone state within `100 ms`.
 
 ### Phase 1.4 — SolidJS Operator Console Skeleton (`web/`)
-- [ ] Scaffold SolidJS + TypeScript + Vite + Tailwind + Kobalte app under `web/`.
-- [ ] Build `<canvas>` video player decoding `/ws/video` binary frames via `createImageBitmap` and tracking active `frame_id`.
-- [ ] Implement keyboard (`WASD`, Arrows, `PageUp`/`PageDown`, `Space` E-Stop) and Gamepad API input streaming at 30 Hz over `/ws/control`, plus live telemetry HUD.
+- [x] Scaffold SolidJS + TypeScript + Vite + Tailwind + Kobalte app under `web/`.
+- [x] Build `<canvas>` video player decoding `/ws/video` binary frames via `createImageBitmap` and tracking active `frame_id`.
+- [x] Implement keyboard (`WASD`, Arrows, `PageUp`/`PageDown`, `Space` E-Stop) and Gamepad API input streaming at 30 Hz over `/ws/control`, plus live telemetry HUD.
 - **Verification:**
   - Run `npm run typecheck`, `npm run build`, and component/unit tests (`vitest`) verifying binary frame header parsing (`DataView.getBigUint64`), keyboard-to-axes mapping, and `Space` E-Stop dispatch.
   - Run Playwright headless browser test against `core/` in simulator mode asserting `<canvas>` renders non-blank frames and HUD updates when keyboard events fire.

@@ -1,14 +1,14 @@
 ---
 name: verify-surveillance-drone
-description: "Launch, health-check, drive, and collect reproducible verification evidence (`docs/evidence/phase-X/`) for the surveillance drone stack (`core/` Rust workspace; growing across `server/`, `web/`, and `ovms/` as roadmap phases land). Defaults to isolated `DRONE_TYPE=sim` runs."
+description: "Launch, health-check, drive, and collect reproducible verification evidence (`docs/evidence/phase-X/`) for the surveillance drone stack (`core/` Rust + `drone-sim` + `web/` SolidJS; growing across `server/` Python ML and `ovms/` as roadmap phases land). Defaults to isolated `DRONE_TYPE=sim` runs."
 disable-model-invocation: true
 ---
 
 # Verify Surveillance Drone
 
-Scripted, reproducible verification harness for the surveillance drone codebase. Currently covers **Phase 1.1** (`core/` Rust workspace: `drone-core`, `drone-sim`, `server` skeleton). Extend this skill and `features/` alongside each subsequent `Phase X.Y` PR.
+Scripted, reproducible verification harness for the surveillance drone codebase. Covers **Phase 1** (`core/` Rust workspace with `drone-core`, `drone-sim` MP4/webcam/synthetic sources, `axum` HTTP/WebSocket hub, and `web/` SolidJS operator console). Extend this skill and `features/` alongside each subsequent `Phase X.Y` PR.
 
-All commands below assume the repository root (`/home/antigravity/henryouly/turbodrone`) and use the executable helper:
+All commands assume the repository root (`/home/antigravity/henryouly/turbodrone`) and use:
 
 ```bash
 .agents/skills/verify-surveillance-drone/scripts/verify-drone <subcommand>
@@ -16,22 +16,19 @@ All commands below assume the repository root (`/home/antigravity/henryouly/turb
 
 ## Safety & Isolation Rules
 
-- **Default mode:** `DRONE_TYPE=sim`. Never pass `DRONE_TYPE=x69_lg` unless the user explicitly authorizes a live Loiley X69 hardware verification run with bench/prop-guard safety confirmed.
-- **Run-scoped isolation:** `launch` creates a disposable run directory under `/tmp/verify-surveillance-drone-<run_id>/` containing an empty `data/` (`DATA_DIR`), `run.env` manifest, and `.pids` file. Never share `DATA_DIR`, ports, or UDS sockets with an active operator session.
-- **PID-scoped cleanup:** `cleanup` terminates only PIDs listed in `.pids` (never `pkill` by process name), deletes `/tmp/verify-surveillance-drone-<run_id>/`, and **never** deletes `docs/evidence/`.
+- **Default mode:** `DRONE_TYPE=sim`. Never pass `DRONE_TYPE=x69_lg` unless the user explicitly authorizes a live Loiley X69 hardware verification run (`ALLOW_HARDWARE_X69=1` + bench/prop-guard safety confirmed).
+- **Run-scoped isolation:** `launch` allocates an ephemeral `127.0.0.1` HTTP port, creates a disposable `/tmp/verify-surveillance-drone-<run_id>/data/` (`DATA_DIR`), writes `run.env`, and records spawned PIDs in `.pids`. Never share `DATA_DIR` or ports with an active operator session.
+- **PID-scoped cleanup:** `cleanup` terminates only PIDs recorded in `.pids` (never `pkill` by process name), deletes `/tmp/verify-surveillance-drone-<run_id>/`, and **never** deletes `docs/evidence/`.
 
 ## Launch
 
-Build the active Rust workspace (`core/`) and initialize an isolated verification run from an empty temporary `DATA_DIR`:
+Build `core/` and `web/`, launch `core/target/debug/server` in `DRONE_TYPE=sim` + `SIM_VIDEO_MODE=mp4` (`tests/fixtures/sim_test_10s.mp4`) serving `STATIC_DIR=web/dist` on an ephemeral loopback port, and wait for operational readiness:
 
 ```bash
 .agents/skills/verify-surveillance-drone/scripts/verify-drone launch
 ```
 
-- Refuses to proceed if `DRONE_TYPE` is set to `x69_lg` without `ALLOW_HARDWARE_X69=1`.
-- Creates `/tmp/verify-surveillance-drone-<run_id>/data/` (empty `DATA_DIR`), writes `run.env` and `.pids`, and symlinks `/tmp/verify-surveillance-drone-current` to the active run directory.
-- Runs `cargo build --workspace` in `core/` and confirms `core/target/debug/server` exists.
-- **Operational readiness (Phase 1.1):** workspace builds cleanly, `core/target/debug/server` is executable, `DATA_DIR` exists and is empty, and `DRONE_TYPE=sim` is recorded in `run.env`.
+- **Operational readiness:** `GET /health` returns `200 OK` with `status == "ok"`, `connected == true`, `video_running == true`, and `frame_id >= 5` (proving live MP4 decode + `turbojpeg` encode + 25 Hz control loop).
 
 ## Doctor
 
@@ -42,52 +39,43 @@ Read-only health check for the active verification run:
 ```
 
 Checks:
-1. Active run manifest (`run.env`) exists and `DATA_DIR` is an isolated temporary directory under `/tmp/`.
-2. `DRONE_TYPE` is `sim` (or explicitly authorized `x69_lg`).
-3. Every PID listed in `.pids` (if any long-lived services are running) is alive.
-4. `rustc`, `cargo`, `clippy`, `rustfmt`, and the built `core/target/debug/server` binary are present and executable.
-
-Run `doctor` before the first `drive` and after any unexpected failure.
+1. Active run manifest (`run.env`) exists and `DATA_DIR` is isolated under `/tmp/`.
+2. Every PID recorded in `.pids` is alive.
+3. `GET /health` returns `200 OK` with `connected == true`, `video_running == true`, and `frame_id >= 1`.
+4. `GET /` serves the built `web/` SolidJS console (`Surveillance Drone Console`).
 
 ## Drive
 
-Drive mapped features from [`features/README.md`](features/README.md) through the helper script:
+Run the full Phase 1 verification suite (Rust tests + clippy + fmt, SolidJS `vitest` + `tsc`, Playwright headless Chrome E2E + MP4 demo recording, and the 60-second continuous FPS/latency/E-Stop benchmark):
 
 ```bash
-# Drive individual Phase 1.1 features
-.agents/skills/verify-surveillance-drone/scripts/verify-drone drive core-flight-controls --evidence-dir docs/evidence/phase-1.1
-.agents/skills/verify-surveillance-drone/scripts/verify-drone drive hardware-abstraction-traits --evidence-dir docs/evidence/phase-1.1
-
-# Or run all active Phase 1.1 features + lint/format gates
-.agents/skills/verify-surveillance-drone/scripts/verify-drone drive all --evidence-dir docs/evidence/phase-1.1
+.agents/skills/verify-surveillance-drone/scripts/verify-drone drive phase1-e2e --evidence-dir docs/evidence/phase-1
 ```
 
-Each `drive` command executes the real Rust test targets, clippy (`-D warnings`), `rustfmt --check`, and the compiled `server` binary against the isolated `DATA_DIR`, writing raw command outputs into the target `--evidence-dir`.
+Inspect live endpoints with `api`:
 
-## Evidence (`docs/evidence/phase-X/`)
+```bash
+.agents/skills/verify-surveillance-drone/scripts/verify-drone api GET /health
+.agents/skills/verify-surveillance-drone/scripts/verify-drone api GET /api/metrics
+```
 
-- Phase 1.1 sub-phase evidence writes to `docs/evidence/phase-1.1/` (separate from the full Phase 1 milestone E2E evidence directory `docs/evidence/phase-1/`, which requires Phases 1.2–1.4).
-- Required files for a Phase 1.1 run:
-  - `core_flight_controls.txt` — `cargo test -p drone-core control::tests` output proving `NaN`/`±Inf`/out-of-range clamping, deadzone zeroing, roll/pitch-only speed tier scaling, `{0, 1, 2}` tilt/speed bounds, and E-Stop neutral enforcement.
-  - `hardware_abstraction_traits.txt` — `cargo test --workspace` (including `Box<dyn FlightTransport>` and `Box<dyn VideoSource>` object-safety tests and `drone-sim` linkage) + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo fmt --all -- --check` + `server` binary smoke output.
-  - `README.md` — concise summary recording `run_id`, `DRONE_TYPE`, commands run, pass/fail status, stand-in gaps, and links to every captured file.
+## Evidence (`docs/evidence/phase-1/`)
+
+Maps directly to **Phase 1 E2E Verification & Required Evidence** in `docs/design/ROADMAP.md`:
+- `test_results.txt` — full output of `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`, `vitest`, `tsc --noEmit`, and `web/e2e/phase1.spec.ts`.
+- `sim_latency_fps.json` — 60-second continuous control session summary proving `25–30 FPS` rendered on `<canvas>`, `< 60 ms` local latency, `<= 40 ms` E-Stop, and `0` console/page errors or WS disconnects.
+- `phase1_console_demo.mp4` — H.264 MP4 recording of the live SolidJS console showing `<canvas>` video, HUD axis/tilt response to keyboard input, and `Space` E-Stop activation.
+- `README.md` — sign-off summary linking all captured files and listing stand-in gaps.
 
 ## Cleanup
 
-Tear down the active verification run (always run after both passing and failing runs):
+Always run after both passing and failing runs:
 
 ```bash
 .agents/skills/verify-surveillance-drone/scripts/verify-drone cleanup
 ```
 
-- Sends `TERM` (then `KILL` if needed) only to PIDs recorded in `.pids`.
-- Removes `/tmp/verify-surveillance-drone-<run_id>/` and `/tmp/verify-surveillance-drone-current`.
-- Preserves all artifacts under `docs/evidence/`.
-
 ## Helpers
 
-- `scripts/verify-drone` (`chmod +x`) supports:
-  - `launch` — build `core/` and create an isolated run directory + manifest
-  - `doctor` — read-only health check on run manifest, `DRONE_TYPE`, PIDs, and binaries
-  - `drive <core-flight-controls|hardware-abstraction-traits|all> [--evidence-dir <path>]` — execute mapped verification checks and save raw outputs
-  - `cleanup` — PID-scoped teardown and temp `DATA_DIR` removal without touching `docs/evidence/`
+- `scripts/verify-drone` (`chmod +x`) — `launch`, `doctor`, `api`, `drive`, `cleanup`
+- `scripts/bench-60s.mjs` (`chmod +x`) — 60-second Playwright + `/api/metrics` continuous control & FPS/latency benchmark
