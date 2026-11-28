@@ -36,10 +36,12 @@ Wait for reactive completion notifications (never poll in a loop). If a candidat
 
 ## Phase C: Cross-judge
 
-After all Phase B candidates finish, spawn one read-only **`research`** subagent (`Model: "inherit"`) to act as an independent rubric judge:
-- Pass the rubric from Phase A and only anonymized candidate path labels (`candidate-1`, `candidate-2`, `candidate-3`) — no author hints or coordinator bias.
-- Ask the judge to score every candidate criterion-by-criterion with concrete code/line citations and recommend a base plus notable graftable ideas.
-- Read the candidates yourself in Phase D while or after the judge scores them.
+After all Phase B candidates finish, run read-only cross-judging using the configured cross-judge pool: **`neon xhigh`** and **`carbon high`**:
+- In multi-model runtimes that accept model slugs, spawn read-only judges on **`neon xhigh`** and **`carbon high`** (or pick the cross-vendor entry when running a single judge, never matching the parent model's vendor if known).
+- In runtimes whose subagent tool only accepts tier enums (such as Antigravity's `invoke_subagent`, which accepts `inherit | pro | flash | flash_lite`), fall back to spawning read-only **`research`** subagent(s) with `Model: "pro"` (or `"inherit"`), and explicitly state in the synthesis output that `neon xhigh` / `carbon high` slug selection fell back to the runtime's tier enum.
+- Pass each judge the rubric from Phase A and only anonymized candidate path labels (`candidate-1`, `candidate-2`, `candidate-3`) — no author hints or coordinator bias.
+- Ask each judge to score every candidate criterion-by-criterion with concrete code/line citations and recommend a base plus notable graftable ideas.
+- Read the candidates yourself in Phase D while or after the judges score them.
 
 ## Phase D: Pick a Base
 
