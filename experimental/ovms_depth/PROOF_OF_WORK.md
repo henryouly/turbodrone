@@ -46,7 +46,37 @@ Both resolutions exported to ONNX opset 12 load `AVAILABLE` in `openvino/model_s
 
 ---
 
-## 4. Unit Tests (`python -m pytest -v`)
+## 4. Live Intel UHD 600 GPU Deployment (`192.168.20.210`) — `320×320` vs `384×384` OpenVINO 2023.0 IR
+
+Both resolutions were converted to **OpenVINO 2023.0 IR v11** (`opset <= 11`, `NHWC UINT8` BGR fused `PrePostProcessor`, `FP16`-compressed `10.3 MB` `.bin` weights, `FP32` `(1, 1, H, W)` output) and deployed concurrently on `192.168.20.210` (`target_device: GPU`, `PERFORMANCE_HINT: LATENCY`) alongside `yolo26n` v4 IR, `yolov8n` v2 IR, and `mobilenet` v1 IR.
+
+### Visual Comparison (`kserve-rest-jpeg`, Fused with `yolo26n` v4 IR on GPU)
+
+| `yolo26n_depth_320` (`6.68 FPS` depth / `4.74 FPS` fused) | `yolo26n_depth_384` (`4.93 FPS` depth / `3.89 FPS` fused) |
+|---|---|
+| ![bus 320 gpu](docs/bus_fused_depth_320_gpu.jpg) | ![bus 384 gpu](docs/bus_fused_depth_384_gpu.jpg) |
+| Pedestrians `6.2 m`, `6.7 m`, `6.9 m`, `8.0 m`; softer foreground silhouettes | Pedestrians `4.3 m`, `4.8 m`, `5.4 m`, `6.7 m`; sharp pedestrian silhouettes & accurate metric scale |
+| ![zidane 320 gpu](docs/zidane_fused_depth_320_gpu.jpg) | ![zidane 384 gpu](docs/zidane_fused_depth_384_gpu.jpg) |
+| Foreground persons `2.05 m`, `2.28 m`; `NAV: STEER_RIGHT` | Foreground persons `2.04 m`, `2.15 m`; `NAV: STEER_RIGHT` |
+
+### GPU Latency & Protocol Benchmark (`bus.jpg`, 15 runs, 5 warmup)
+
+| Model | GFLOPs | Protocol | Depth Pre (ms) | Depth Infer (ms) | Depth Post (ms) | Depth Mean (ms) | p50 / p95 (ms) | Depth FPS | Fused + `yolo26n` v4 (ms) | Fused FPS | Min / Med / Max (m) |
+|---|---:|---|---:|---:|---:|---:|---|---:|---:|---:|---|
+| **`yolo26n_depth_320`** | 8.1 | **`kserve-rest-jpeg`** | 0.57 | **146.63** | 2.45 | **149.65** | **131.06 / 229.35** | **6.68** | **210.88** | **4.74** | `3.84 / 7.83 / 22.28` |
+| `yolo26n_depth_320` | 8.1 | `kserve-rest-bin-bin` | 0.65 | 168.36 | 2.71 | 171.73 | 176.12 / 204.46 | 5.82 | - | - | `4.00 / 8.29 / 23.44` |
+| `yolo26n_depth_320` | 8.1 | `kserve-grpc-deflate` | 0.72 | 242.62 | 2.32 | 245.67 | 216.45 / 447.86 | 4.07 | - | - | `4.00 / 8.29 / 23.44` |
+| **`yolo26n_depth_384`** | 11.7 | **`kserve-rest-jpeg`** | 0.74 | **198.75** | 3.40 | **202.90** | **189.76 / 280.81** | **4.93** | **257.07** | **3.89** | `2.99 / 7.20 / 20.44` |
+| `yolo26n_depth_384` | 11.7 | `kserve-rest-bin-bin` | 0.71 | 231.78 | 4.01 | 236.50 | 234.48 / 262.26 | 4.23 | - | - | `3.17 / 7.64 / 20.80` |
+| `yolo26n_depth_384` | 11.7 | `kserve-grpc-deflate` | 0.77 | 236.99 | 2.92 | 240.68 | 230.21 / 288.25 | 4.15 | - | - | `3.17 / 7.64 / 20.80` |
+
+### `320×320` vs `384×384` GPU Trade-off
+- **Speed**: `320×320` is **1.36× faster** standalone (`149.65 ms` / `6.68 FPS` vs `202.90 ms` / `4.93 FPS`) and **1.22× faster** fused (`4.74 FPS` vs `3.89 FPS`).
+- **Quality & Metric Calibration**: `384×384` preserves noticeably sharper pedestrian/obstacle boundaries and stays close to the `512×512` metric scale (`4.3 m–5.4 m` on `bus.jpg`), whereas `320×320` softens edges and overestimates mid-range outdoor distances (`6.2 m–6.9 m`). For obstacle avoidance & person distance control, **`384×384` via `kserve-rest-jpeg` (~5 FPS depth / ~4 FPS fused)** is the better quality/speed sweet spot, while **`320×320`** is best if you need maximum frame rate (`~6.7 FPS`) with a scalar calibration factor.
+
+---
+
+## 5. Unit Tests (`python -m pytest -v`)
 
 ```text
 tests/test_depth.py::test_preprocess_and_postprocess_shapes PASSED       [ 25%]

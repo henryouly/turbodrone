@@ -91,12 +91,24 @@ class PersonWithDepth:
         }
 
 
-def preprocess_depth_image(image_bgr: np.ndarray, input_size: int) -> np.ndarray:
-    """Direct scale-fill resize (matching Ultralytics DepthPredictor.scale_fill=True) to NCHW FP32."""
+def preprocess_depth_image(
+    image_bgr: np.ndarray,
+    input_size: int,
+    layout: str = "NCHW",
+    dtype: np.dtype | type = np.float32,
+) -> np.ndarray:
+    """Direct scale-fill resize (matching Ultralytics DepthPredictor.scale_fill=True)."""
     resized = cv2.resize(image_bgr, (input_size, input_size), interpolation=cv2.INTER_LINEAR)
+    np_dtype = np.dtype(dtype)
+    if layout == "NHWC":
+        if np_dtype == np.uint8:
+            return np.ascontiguousarray(resized[None, ...], dtype=np.uint8)
+        return np.ascontiguousarray(resized[None, ...].astype(np.float32) / 255.0, dtype=np_dtype)
     rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    if np_dtype == np.uint8:
+        return np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))[None, ...], dtype=np.uint8)
     chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
-    return np.ascontiguousarray(chw[None, ...], dtype=np.float32)
+    return np.ascontiguousarray(chw[None, ...], dtype=np_dtype)
 
 
 def postprocess_depth_map(raw_output: np.ndarray, orig_shape: tuple[int, int]) -> np.ndarray:
@@ -293,23 +305,52 @@ def render_depth_panel(
     return np.hstack([left, right])
 
 
+def _nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float = 0.45) -> list[int]:
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        iou = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
+        order = order[1:][iou <= iou_threshold]
+    return keep
+
+
 class OvmsDepthClient:
-    """KServe v2 binary REST client for YOLO26n-depth + optional YOLO26n person fusion."""
+    """KServe v2 REST (binary & JPEG) / gRPC client for YOLO26n-depth + YOLO26n person fusion."""
 
     def __init__(
         self,
         host: str = "127.0.0.1",
         rest_port: int = 8000,
-        depth_model: str = "yolo26n_depth",
+        grpc_port: int = 9000,
+        depth_model: str = "yolo26n_depth_320",
         det_model: str = "yolo26n",
-        timeout: float = 15.0,
+        protocol: str = "kserve-rest-jpeg",
+        timeout: float = 30.0,
     ) -> None:
+        self.host = host
+        self.rest_port = rest_port
+        self.grpc_port = grpc_port
         self.base_url = f"http://{host}:{rest_port}"
         self.depth_model = depth_model
         self.det_model = det_model
+        self.protocol = protocol
         self.timeout = timeout
         self._session = requests.Session()
         self._meta: dict[str, dict] = {}
+        self._grpc_client = None
 
     def is_ready(self) -> bool:
         try:
@@ -324,11 +365,22 @@ class OvmsDepthClient:
             self._meta[model_name] = resp.json()
         return self._meta[model_name]
 
-    def _infer_binary(self, model_name: str, tensor: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def _input_spec(meta: dict) -> tuple[int, str, np.dtype, str]:
+        inp = meta["inputs"][0]
+        shape = [int(d) for d in inp["shape"]]
+        dtype_str = inp.get("datatype", "FP32")
+        dtype_map = {"UINT8": np.uint8, "FP16": np.float16, "FP32": np.float32}
+        np_dtype = np.dtype(dtype_map.get(dtype_str, np.float32))
+        if len(shape) == 4 and shape[3] == 3 and shape[1] != 3:
+            return shape[1], "NHWC", np_dtype, dtype_str
+        return shape[2], "NCHW", np_dtype, dtype_str
+
+    def _infer_binary(self, model_name: str, tensor: np.ndarray, dtype_str: str = "FP32") -> tuple[np.ndarray, int, int]:
         meta = self.get_metadata(model_name)
         in_name = meta["inputs"][0]["name"]
         out_name = meta["outputs"][0]["name"]
-        arr = np.ascontiguousarray(tensor, dtype=np.float32)
+        arr = np.ascontiguousarray(tensor)
         raw_bytes = arr.tobytes()
 
         header = {
@@ -336,16 +388,17 @@ class OvmsDepthClient:
                 {
                     "name": in_name,
                     "shape": list(arr.shape),
-                    "datatype": "FP32",
+                    "datatype": dtype_str,
                     "parameters": {"binary_data_size": len(raw_bytes)},
                 }
             ],
             "outputs": [{"name": out_name, "parameters": {"binary_data": True}}],
         }
-        hb = json.dumps(header).encode("utf-8")
+        hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        body = hb + raw_bytes
         resp = self._session.post(
             f"{self.base_url}/v2/models/{model_name}/infer",
-            data=hb + raw_bytes,
+            data=body,
             headers={
                 "Content-Type": "application/octet-stream",
                 "Inference-Header-Content-Length": str(len(hb)),
@@ -357,17 +410,88 @@ class OvmsDepthClient:
         resp_meta = json.loads(resp.content[:hl].decode("utf-8"))
         out = resp_meta["outputs"][0]
         if "data" in out:
-            return np.asarray(out["data"], dtype=np.float32).reshape(out["shape"])
-        return np.frombuffer(resp.content[hl:], dtype=np.float32).reshape(out["shape"]).copy()
+            res = np.asarray(out["data"], dtype=np.float32).reshape(out["shape"])
+        else:
+            res = np.frombuffer(resp.content[hl:], dtype=np.float32).reshape(out["shape"]).copy()
+        return res, len(body), len(resp.content)
+
+    def _infer_jpeg(self, model_name: str, image_bgr_resized: np.ndarray) -> tuple[np.ndarray, int, int]:
+        meta = self.get_metadata(model_name)
+        in_name = meta["inputs"][0]["name"]
+        out_name = meta["outputs"][0]["name"]
+        ok, enc = cv2.imencode(".jpg", image_bgr_resized, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        if not ok:
+            raise RuntimeError("Failed to encode JPEG")
+        jpg = enc.tobytes()
+        framed = len(jpg).to_bytes(4, "little") + jpg
+        header = {
+            "inputs": [
+                {
+                    "name": in_name,
+                    "shape": [1],
+                    "datatype": "BYTES",
+                    "parameters": {"binary_data_size": len(framed)},
+                }
+            ],
+            "outputs": [{"name": out_name, "parameters": {"binary_data": True}}],
+        }
+        hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        body = hb + framed
+        resp = self._session.post(
+            f"{self.base_url}/v2/models/{model_name}/infer",
+            data=body,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Inference-Header-Content-Length": str(len(hb)),
+            },
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        hl = int(resp.headers["Inference-Header-Content-Length"])
+        resp_meta = json.loads(resp.content[:hl].decode("utf-8"))
+        out = resp_meta["outputs"][0]
+        res = np.frombuffer(resp.content[hl:], dtype=np.float32).reshape(out["shape"]).copy()
+        return res, len(body), len(resp.content)
+
+    def _infer_grpc(
+        self, model_name: str, tensor: np.ndarray, dtype_str: str, compression: str | None = "deflate"
+    ) -> tuple[np.ndarray, int, int]:
+        import tritonclient.grpc as grpcclient
+
+        meta = self.get_metadata(model_name)
+        in_name = meta["inputs"][0]["name"]
+        out_name = meta["outputs"][0]["name"]
+        if self._grpc_client is None:
+            self._grpc_client = grpcclient.InferenceServerClient(url=f"{self.host}:{self.grpc_port}")
+        infer_in = grpcclient.InferInput(in_name, list(tensor.shape), dtype_str)
+        infer_in.set_data_from_numpy(tensor)
+        infer_out = grpcclient.InferRequestedOutput(out_name)
+        res = self._grpc_client.infer(
+            model_name=model_name,
+            inputs=[infer_in],
+            outputs=[infer_out],
+            compression_algorithm=compression,
+        )
+        arr = res.as_numpy(out_name)
+        return arr, tensor.nbytes, arr.nbytes
+
+    def _infer(self, model_name: str, tensor: np.ndarray, layout: str, dtype_str: str) -> tuple[np.ndarray, int, int]:
+        if self.protocol == "kserve-rest-jpeg" and layout == "NHWC" and dtype_str == "UINT8":
+            return self._infer_jpeg(model_name, tensor[0])
+        if self.protocol == "kserve-grpc-deflate":
+            return self._infer_grpc(model_name, tensor, dtype_str, compression="deflate")
+        if self.protocol == "kserve-grpc":
+            return self._infer_grpc(model_name, tensor, dtype_str, compression=None)
+        return self._infer_binary(model_name, tensor, dtype_str=dtype_str)
 
     def estimate_depth(self, image_bgr: np.ndarray) -> tuple[np.ndarray, DepthTimings]:
         meta = self.get_metadata(self.depth_model)
-        input_size = int(meta["inputs"][0]["shape"][2])
+        input_size, layout, np_dtype, dtype_str = self._input_spec(meta)
 
         t0 = time.perf_counter()
-        tensor = preprocess_depth_image(image_bgr, input_size=input_size)
+        tensor = preprocess_depth_image(image_bgr, input_size=input_size, layout=layout, dtype=np_dtype)
         t1 = time.perf_counter()
-        raw = self._infer_binary(self.depth_model, tensor)
+        raw, _, _ = self._infer(self.depth_model, tensor, layout=layout, dtype_str=dtype_str)
         t2 = time.perf_counter()
         depth_map = postprocess_depth_map(raw, orig_shape=image_bgr.shape[:2])
         t3 = time.perf_counter()
@@ -383,11 +507,12 @@ class OvmsDepthClient:
         image_bgr: np.ndarray,
         depth_map_m: np.ndarray,
         conf_threshold: float = 0.30,
+        iou_threshold: float = 0.45,
     ) -> tuple[list[PersonWithDepth], float]:
         """Run YOLO26n person detection via OVMS and sample metric depth per person."""
         t0 = time.perf_counter()
         meta = self.get_metadata(self.det_model)
-        input_size = int(meta["inputs"][0]["shape"][2])
+        input_size, layout, np_dtype, dtype_str = self._input_spec(meta)
 
         orig_h, orig_w = image_bgr.shape[:2]
         scale = min(input_size / orig_h, input_size / orig_w)
@@ -399,31 +524,73 @@ class OvmsDepthClient:
         padded = cv2.copyMakeBorder(
             resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114)
         )
-        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-        tensor = np.ascontiguousarray(
-            (np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0)[None, ...],
-            dtype=np.float32,
-        )
+        if layout == "NHWC":
+            tensor = (
+                np.ascontiguousarray(padded[None, ...], dtype=np.uint8)
+                if np_dtype == np.uint8
+                else np.ascontiguousarray(padded[None, ...].astype(np.float32) / 255.0, dtype=np_dtype)
+            )
+        else:
+            rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+            tensor = (
+                np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))[None, ...], dtype=np.uint8)
+                if np_dtype == np.uint8
+                else np.ascontiguousarray(
+                    (np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0)[None, ...],
+                    dtype=np_dtype,
+                )
+            )
 
-        raw = self._infer_binary(self.det_model, tensor)
+        raw, _, _ = self._infer(self.det_model, tensor, layout=layout, dtype_str=dtype_str)
         det_ms = (time.perf_counter() - t0) * 1000.0
-        if raw.ndim == 3 and raw.shape[0] == 1:
-            raw = raw[0]
+        arr = np.asarray(raw, dtype=np.float32)
+        if arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr[0]
 
         persons: list[PersonWithDepth] = []
-        for row in raw:
-            score = float(row[4])
-            cls_id = int(round(float(row[5])))
-            if score < conf_threshold or cls_id != COCO_PERSON_CLASS_ID:
-                continue
-            x1 = max(0.0, min((float(row[0]) - left) / scale, float(orig_w)))
-            y1 = max(0.0, min((float(row[1]) - top) / scale, float(orig_h)))
-            x2 = max(0.0, min((float(row[2]) - left) / scale, float(orig_w)))
-            y2 = max(0.0, min((float(row[3]) - top) / scale, float(orig_h)))
-            if x2 <= x1 or y2 <= y1:
-                continue
-            med_m, p10_m = sample_box_distance_m(depth_map_m, x1, y1, x2, y2)
-            persons.append(PersonWithDepth(x1, y1, x2, y2, score, med_m, p10_m))
+        if arr.ndim == 2 and arr.shape[1] == 6:
+            # End-to-end (N, 6): [x1, y1, x2, y2, conf, cls]
+            for row in arr:
+                score = float(row[4])
+                cls_id = int(round(float(row[5])))
+                if score < conf_threshold or cls_id != COCO_PERSON_CLASS_ID:
+                    continue
+                x1 = max(0.0, min((float(row[0]) - left) / scale, float(orig_w)))
+                y1 = max(0.0, min((float(row[1]) - top) / scale, float(orig_h)))
+                x2 = max(0.0, min((float(row[2]) - left) / scale, float(orig_w)))
+                y2 = max(0.0, min((float(row[3]) - top) / scale, float(orig_h)))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                med_m, p10_m = sample_box_distance_m(depth_map_m, x1, y1, x2, y2)
+                persons.append(PersonWithDepth(x1, y1, x2, y2, score, med_m, p10_m))
+        elif arr.ndim == 2 and arr.shape[0] >= 5:
+            # Raw (5, N) person-only or (84, N) full COCO -> NMS
+            preds = arr.T
+            if arr.shape[0] == 5:
+                scores = preds[:, 4]
+                mask = scores >= conf_threshold
+            else:
+                cls_scores = preds[:, 4:]
+                cls_ids = np.argmax(cls_scores, axis=1)
+                scores = cls_scores[np.arange(len(preds)), cls_ids]
+                mask = (scores >= conf_threshold) & (cls_ids == COCO_PERSON_CLASS_ID)
+            if np.any(mask):
+                b = preds[mask, :4]
+                boxes = np.empty_like(b)
+                boxes[:, 0] = b[:, 0] - b[:, 2] * 0.5
+                boxes[:, 1] = b[:, 1] - b[:, 3] * 0.5
+                boxes[:, 2] = b[:, 0] + b[:, 2] * 0.5
+                boxes[:, 3] = b[:, 1] + b[:, 3] * 0.5
+                sc = scores[mask]
+                for idx in _nms_xyxy(boxes, sc, iou_threshold):
+                    x1 = max(0.0, min((float(boxes[idx, 0]) - left) / scale, float(orig_w)))
+                    y1 = max(0.0, min((float(boxes[idx, 1]) - top) / scale, float(orig_h)))
+                    x2 = max(0.0, min((float(boxes[idx, 2]) - left) / scale, float(orig_w)))
+                    y2 = max(0.0, min((float(boxes[idx, 3]) - top) / scale, float(orig_h)))
+                    if x2 <= x1 or y2 <= y1:
+                        continue
+                    med_m, p10_m = sample_box_distance_m(depth_map_m, x1, y1, x2, y2)
+                    persons.append(PersonWithDepth(x1, y1, x2, y2, float(sc[idx]), med_m, p10_m))
 
         persons.sort(key=lambda p: p.distance_m)
         return persons, det_ms

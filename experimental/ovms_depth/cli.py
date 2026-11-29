@@ -27,8 +27,17 @@ from depth_estimator import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="OVMS YOLO26n-depth Metric Depth Estimation CLI")
-    parser.add_argument("--host", default="127.0.0.1", help="OVMS host (default: 127.0.0.1)")
+    parser.add_argument("--host", default="192.168.20.210", help="OVMS host (default: 192.168.20.210)")
     parser.add_argument("--rest-port", type=int, default=8000, help="OVMS REST port (default: 8000)")
+    parser.add_argument("--grpc-port", type=int, default=9000, help="OVMS gRPC port (default: 9000)")
+    parser.add_argument("--depth-model", default="yolo26n_depth_320", help="OVMS depth model name")
+    parser.add_argument("--det-model", default="yolo26n", help="OVMS person detector model name")
+    parser.add_argument(
+        "--protocol",
+        choices=("kserve-rest-jpeg", "kserve-rest-bin-bin", "kserve-grpc-deflate", "kserve-grpc"),
+        default="kserve-rest-jpeg",
+        help="OVMS wire protocol (default: kserve-rest-jpeg)",
+    )
     parser.add_argument("--danger-m", type=float, default=1.5, help="Obstacle BLOCKED threshold in meters")
     parser.add_argument("--caution-m", type=float, default=3.0, help="Obstacle CAUTION threshold in meters")
 
@@ -60,13 +69,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    client = OvmsDepthClient(host=args.host, rest_port=args.rest_port)
+    client = OvmsDepthClient(
+        host=args.host,
+        rest_port=args.rest_port,
+        grpc_port=args.grpc_port,
+        depth_model=args.depth_model,
+        det_model=args.det_model,
+        protocol=args.protocol,
+    )
 
     if args.command == "health":
         out = {
             "server_ready": client.is_ready(),
-            "yolo26n_depth": client.get_metadata("yolo26n_depth"),
-            "yolo26n": client.get_metadata("yolo26n"),
+            args.depth_model: client.get_metadata(args.depth_model),
+            args.det_model: client.get_metadata(args.det_model),
         }
         print(json.dumps(out, indent=2))
         return
@@ -136,8 +152,8 @@ def main() -> None:
     if args.command == "compare-pytorch":
         from ultralytics import YOLO
 
-        meta = client.get_metadata("yolo26n_depth")
-        imgsz = int(meta["inputs"][0]["shape"][2])
+        meta = client.get_metadata(args.depth_model)
+        imgsz, _, _, _ = client._input_spec(meta)
 
         ovms_depth, timings = client.estimate_depth(img)
         pt_model = YOLO(args.weights)
