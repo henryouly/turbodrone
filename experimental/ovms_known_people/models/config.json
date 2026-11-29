@@ -1,0 +1,50 @@
+{
+  "model_config_list": [
+    {
+      "config": {
+        "name": "yolo26n",
+        "base_path": "/models/yolo26n",
+        "target_device": "GPU",
+        "nireq": 2,
+        "plugin_config": {
+          "PERFORMANCE_HINT": "LATENCY"
+        }
+      }
+    },
+    {
+      "config": {
+        "name": "scrfd_500m",
+        "base_path": "/models/scrfd_500m",
+        "target_device": "GPU",
+        "shape": "(1,3,640,640)",
+        "nireq": 2,
+        "plugin_config": {
+          "PERFORMANCE_HINT": "LATENCY"
+        }
+      }
+    },
+    {
+      "config": {
+        "name": "arcface_mbf",
+        "base_path": "/models/arcface_mbf",
+        "target_device": "GPU",
+        "shape": "(1,3,112,112)",
+        "nireq": 2,
+        "plugin_config": {
+          "PERFORMANCE_HINT": "LATENCY"
+        }
+      }
+    },
+    {
+      "config": {
+        "name": "person_reid",
+        "base_path": "/models/person_reid",
+        "target_device": "GPU",
+        "nireq": 2,
+        "plugin_config": {
+          "PERFORMANCE_HINT": "LATENCY"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# Downloaded / exported model binaries (regenerate via setup_models.py)
+models/yolo26n/
+models/scrfd_500m/
+models/arcface_mbf/
+models/person_reid/
+models/cache/
+*.pt
+*.onnx
+*.xml
+*.bin
+*.zip
+
+# Local biometric gallery (private; never commit)
+gallery/
+
+# Scratch outputs & test images
+outputs/
+*.jpg
+*.jpeg
+*.png
+!docs/*.jpg
+!docs/*.png
