@@ -120,7 +120,7 @@ stateDiagram-v2
 | Stage | Component | Responsibility |
 | :--- | :--- | :--- |
 | **1. Monocular Depth Estimation** | **Depth Anything V2 Small** (`depth-anything-v2-small` / Metric Outdoor Small; MiDaS Small fallback) | Estimate per-frame forward depth from the 720p RGB stream; apply sky/ground ROI masking, near-quantile aggregation, and temporal EMA smoothing to output a **5-sector obstacle clearance map** (`left`, `center_left`, `center`, `center_right`, `right`), estimated `min_center_clearance_m`, `suggested_avoid_yaw`, `ObstacleAlert` (`CLEAR` / `CAUTION` / `BLOCKED`), and depth confidence. Optionally scale-anchored via metric weights, person heights, or ArUco sizes. |
-| **2. Person Detection** | **YOLO26n** (`yolo26n`, NMS-free; `yolo11n` fallback) | Detect `person` bounding boxes (`class=0`) on 720p outdoor frames at 15–30 FPS with strong small-target recall and low CPU/OpenVINO latency. |
+| **2. Person Detection** | **YOLO26n** (`yolo26n`, NMS-free) | Detect `person` bounding boxes (`class=0`) on 720p outdoor frames at 15–30 FPS with strong small-target recall and low CPU/OpenVINO latency. |
 | **3. Multi-Object Tracking** | ByteTrack | Assign persistent `track_id` across frames, surviving short occlusions and outdoor motion blur. |
 | **4. Face Detection & Alignment** | SCRFD / RetinaFace | Run on upper-body/head crop of each `Pending` (or periodically re-checked) person track to locate face + 5 landmarks. |
 | **5. Face Recognition** | ArcFace / MobileFaceNet | Compute 512-D L2-normalized embedding; compare via cosine similarity against enrolled Known-People embeddings. |

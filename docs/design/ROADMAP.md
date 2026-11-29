@@ -140,7 +140,7 @@ flowchart LR
 ### Phase 3.2 — Pluggable `ModelBackend`, CPU YOLO Person Detection & ByteTrack (`server/`)
 - [ ] Set up `server/` Python package (`uv` + `pyproject.toml`) serving gRPC over Linux UDS (`/tmp/surveillance-ml.sock`).
 - [ ] Define a pluggable `ModelBackend` interface (`ML_BACKEND=local_cpu` default for dev; `ML_BACKEND=ovms` wired in Phase 11.1 for prod).
-- [ ] Implement `LocalCpuBackend` with Ultralytics **YOLO26n** (`yolo26n`, NMS-free, `classes=[0]`, configurable `imgsz=416`/`320`; `yolo11n` fallback) + ByteTrack to emit normalized person bounding boxes with persistent `track_id` and detection confidence.
+- [ ] Implement `LocalCpuBackend` with Ultralytics **YOLO26n** (`yolo26n`, NMS-free, `classes=[0]`, configurable `imgsz=416`/`320`) + ByteTrack to emit normalized person bounding boxes with persistent `track_id` and detection confidence.
 - **Verification:**
   - Run `pytest` on a labeled multi-person fixture video (2 people crossing paths + brief 0.5 s occlusion): assert person detection recall $\ge 90\%$, boxes normalized within `[0, 1]`, and `track_id` persistence across occlusion.
   - Benchmark CPU `AnalyzeFrame` p50/p95 latency on dev host (`< 50 ms` on CPU at `imgsz=416`/`320`).
