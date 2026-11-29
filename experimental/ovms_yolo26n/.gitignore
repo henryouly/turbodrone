@@ -1,3 +1,6 @@
+.venv/
+.venv-ov2023/
+
 # Exported model artifacts (regenerate via export_model.py)
 models/yolo26n/
 *.pt
