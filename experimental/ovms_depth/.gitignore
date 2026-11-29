@@ -1,0 +1,16 @@
+# Exported model binaries (regenerate via export_models.py)
+models/yolo26n_depth/
+models/yolo26n/
+models/cache/
+*.pt
+*.onnx
+*.xml
+*.bin
+
+# Scratch outputs
+outputs/
+*.jpg
+*.jpeg
+*.png
+!docs/*.jpg
+!docs/*.png

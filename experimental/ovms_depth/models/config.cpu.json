@@ -1,0 +1,26 @@
+{
+  "model_config_list": [
+    {
+      "config": {
+        "name": "yolo26n_depth",
+        "base_path": "/models/yolo26n_depth",
+        "target_device": "CPU",
+        "nireq": 2,
+        "plugin_config": {
+          "PERFORMANCE_HINT": "LATENCY"
+        }
+      }
+    },
+    {
+      "config": {
+        "name": "yolo26n",
+        "base_path": "/models/yolo26n",
+        "target_device": "CPU",
+        "nireq": 2,
+        "plugin_config": {
+          "PERFORMANCE_HINT": "LATENCY"
+        }
+      }
+    }
+  ]
+}

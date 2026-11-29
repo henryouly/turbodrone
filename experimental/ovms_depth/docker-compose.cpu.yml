@@ -1,0 +1,16 @@
+# CPU-only override for hosts without /dev/dri Intel GPU.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d
+services:
+  openvino:
+    devices: !reset []
+    group_add: !reset []
+    command:
+      - '--config_path'
+      - '/models/config.cpu.json'
+      - '--port'
+      - '9000'
+      - '--rest_port'
+      - '8000'
+      - '--log_level'
+      - 'INFO'
