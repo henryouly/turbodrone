@@ -152,7 +152,7 @@ flowchart LR
   - Run `pytest` on fixture clips with frontal faces, profile faces, and turned-away subjects: assert frontal face detection recall $\ge 95\%$, accurate `face_visible=false` when back is turned, and valid 5-point landmarks inside the head crop.
 
 ### Phase 3.4 — Monocular CV Depth Estimation & 5-Sector Obstacle Clearance (`server/`)
-- [ ] Integrate **Depth Anything V2 Small** (`depth-anything-v2-small` / Metric Outdoor Small via `onnxruntime` CPU behind `ModelBackend`, with MiDaS Small fallback and configurable frame stride for dev CPU budgets).
+- [ ] Integrate **YOLO26n-depth** (`yolo26n-depth`, metric meters @ `384×384` default / `320×320` fast mode via `ultralytics`/`onnxruntime` CPU behind `ModelBackend`, with Depth Anything V2 Small as an optional Apache-2.0 fallback and configurable frame stride for dev CPU budgets).
 - [ ] Implement sky/ground ROI masking, near-quantile aggregation across 5 horizontal forward sectors (`left`, `center_left`, `center`, `center_right`, `right`), temporal EMA smoothing, and low-confidence detection (sun washout / blur) to emit `DepthSummary` (`sector_clearance_m`, `min_center_clearance_m`, `suggested_avoid_yaw`, `ObstacleAlert`, `confidence`).
 - **Verification:**
   - Run `pytest` on outdoor obstacle-approach fixture clips (tree/pillar/wall dead-ahead, obstacle left with open right, clear yard): assert monotonic decrease in `min_center_clearance_m` on approach, `BLOCKED` alert fires before threshold, `suggested_avoid_yaw` points toward the open sector $\ge 90\%$ of frames, and washed-out/blank frames drop `confidence` to trigger `OBSTACLE_UNKNOWN`.
@@ -506,14 +506,14 @@ flowchart LR
 
 ## Phase 11 — Production Hardening (OpenVINO Model Server)
 
-**Milestone Goal:** Switch ML inference from local dev CPU models to **OpenVINO Model Server (`openvino/model_server`)** for production throughput on Intel CPU/iGPU/NPU (enabling full-rate simultaneous YOLO + Depth Anything V2 + SCRFD + ArcFace), package `core/`, `server/`, `ovms`, and `web/` for repeatable single-command deployment, add optional operator authentication and diagnostics, and prove resilience under faults and sustained operation.
+**Milestone Goal:** Switch ML inference from local dev CPU models to **OpenVINO Model Server (`openvino/model_server`)** for production throughput on Intel CPU/iGPU/NPU (enabling simultaneous YOLO26n + YOLO26n-depth + SCRFD + ArcFace), package `core/`, `server/`, `ovms`, and `web/` for repeatable single-command deployment, add optional operator authentication and diagnostics, and prove resilience under faults and sustained operation.
 
 ### Phase 11.1 — OpenVINO IR Model Export & OVMS Integration (`server/` + `ovms/`)
-- [ ] Add reproducible model-export scripts converting **Depth Anything V2 Small**, **YOLO**, **SCRFD**, and **ArcFace** into **OpenVINO IR** (`.xml` + `.bin`, FP16/INT8) arranged in an OVMS model repository (`models/<model_name>/1/` + `config.json`).
-- [ ] Implement `OvmsKServeBackend` (`ML_BACKEND=ovms`) in `server/` using the KServe v2 gRPC client (`tritonclient.grpc` talking to `openvino/model_server` on `:9000`) as a drop-in swap for `LocalCpuBackend` with zero changes to `core/` or `web/`.
-- [ ] Support Intel iGPU/NPU acceleration via `openvino/model_server:latest-gpu` (`--device /dev/dri`) with automatic CPU (`AUTO` / `CPU`) fallback.
+- [ ] Add reproducible model-export scripts converting **YOLO26n-depth** (`384×384` default / `320×320` fast), **YOLO26n** (person-only `(1,5,2100)`), **SCRFD**, and **ArcFace** into **OpenVINO IR v11** (`.xml` + `.bin`, `opset <= 11` for OVMS `2023.0-gpu` compatibility, `NHWC UINT8` fused `PrePostProcessor`, `FP16`-compressed weights, `FP32` output) arranged in an OVMS model repository (`models/<model_name>/1/` + `config.json`).
+- [ ] Implement `OvmsKServeBackend` (`ML_BACKEND=ovms`) in `server/` using KServe v2 Binary JPEG REST (`:8000`, `kserve-rest-jpeg`, proven fastest on Intel UHD 600 GPU) with optional KServe v2 gRPC (`:9000`) as a drop-in swap for `LocalCpuBackend` with zero changes to `core/` or `web/`.
+- [ ] Support Intel iGPU acceleration via pinned `openvino/model_server:2023.0-gpu` (`--device /dev/dri`, compatible with Intel GeminiLake UHD Graphics 600) with automatic CPU (`AUTO` / `CPU`) fallback.
 - **Verification:**
-  - Run parity test suite (`pytest` against live OVMS container): assert YOLO bounding-box IoU $\ge 0.95$, ArcFace cosine-similarity delta $\le 0.01$, and Depth Anything V2 5-sector clearance relative error $\le 10\%$ with 100% `BLOCKED` alert agreement between `ML_BACKEND=local_cpu` and `ML_BACKEND=ovms`.
+  - Run parity test suite (`pytest` against live OVMS container): assert YOLO26n bounding-box IoU $\ge 0.95$, ArcFace cosine-similarity delta $\le 0.01$, and YOLO26n-depth 5-sector clearance relative error $\le 10\%$ (and `< 1 cm` MAE vs PyTorch at equal resolution) with 100% `BLOCKED` alert agreement between `ML_BACKEND=local_cpu` and `ML_BACKEND=ovms`.
   - Benchmark `AnalyzeFrame` p50/p95 latency under `ML_BACKEND=ovms` vs `ML_BACKEND=local_cpu` and confirm full-rate simultaneous person + depth throughput with lower CPU load.
 
 ### Phase 11.2 — Unified Packaging, Supervision & Optional Operator Auth
@@ -549,7 +549,7 @@ flowchart LR
   - 30-minute soak maintains RC loop jitter p99 `< 5 ms`, steady FPS, and `< 5%` RSS memory drift after warmup.
   - All injected faults trigger safe hover within watchdog limits and self-heal within `15 s`.
 - **Required Evidence (`docs/evidence/phase-11/`):**
-  - `ovms_parity_and_bench.json` — dev CPU vs prod OVMS accuracy parity (YOLO, SCRFD/ArcFace, Depth Anything V2) and p50/p95 latency comparison.
+  - `ovms_parity_and_bench.json` — dev CPU vs prod OVMS accuracy parity (YOLO26n, SCRFD/ArcFace, YOLO26n-depth) and p50/p95 latency comparison.
   - `cold_start_and_recovery_log.txt` — combined launcher logs proving `< 20 s` cold start, `ovms`/`server/` `kill -9` restart recovery, and RTSP reconnect.
   - `soak_30min_metrics.json` (plus RSS/FD/jitter summary) — time-series snapshot proving zero leaks and `< 5 ms` RC jitter over 30 minutes.
   - `phase11_diagnostics_recovery.png` (or `.mp4`) — `web/` login + Diagnostics view showing OVMS status, fault detection, and return to healthy green state.
@@ -560,7 +560,7 @@ flowchart LR
 
 | Risk | Likelihood | Impact | Mitigation |
 | :--- | :---: | :---: | :--- |
-| **Monocular depth scale drift or missed thin obstacles (wires, bare branches, glass)** | High | High | Use Depth Anything V2 Metric Outdoor Small + near-quantile 5-sector pooling + temporal EMA + conservative `BLOCKED` margin (`1.3 m`) + pre-flight visual site check; optionally anchor scale against detected person heights and ArUco markers (Phases 3.4, 5.3, 10.1). |
+| **Monocular depth scale drift or missed thin obstacles (wires, bare branches, glass)** | High | High | Use YOLO26n-depth (`384×384` default with per-resolution/FOV scalar calibration) + near-quantile 5-sector pooling + temporal EMA + conservative `BLOCKED` margin (`1.3 m`) + pre-flight visual site check; optionally anchor scale against detected person heights and ArUco markers (Phases 3.4, 5.3, 10.1). |
 | **Outdoor wind gusts, bright sun glare, or high-altitude optical-flow loss** | High | High | Restrict outdoor X69 flight to calm/light breeze (`< 3–4 m/s`) and low altitude (`1.5–4 m` over textured ground); require ground-only gyro calibration before takeoff; fail-safe depth washout (`OBSTACLE_UNKNOWN`) to hover; test under `x69_outdoor_breeze` in `sim:scene` (Phases 3.4, 5.1, 5.3). |
 | **Forward-only camera blind spots (rear/lateral collision during retreat or sideways drift)** | Medium | High | Disable autonomous lateral roll, cap autonomous backward retreat to tiny bounded pulses (`<= 0.15`), prefer yaw-in-place toward open forward view in `AvoidObstacle`, and clamp forward pitch whenever camera tilt is steeply downward (Phase 5.3). |
 | **Brushed motor wear / battery sag on X69** | High | Medium | Enforce conservative 5-min flight-time watchdog (Phase 2.4); run 80%+ of development and regression tests in `drone-sim` (Phase 1.2); keep spare X69 motor/battery packs for live outdoor flights. |

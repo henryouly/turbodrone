@@ -6,7 +6,7 @@
 
 The system uses a **three-process split architecture**:
 1. **Rust Flight & Core Backend** — Deterministic real-time drone control, RTSP video ingest, autonomous state machine (`Patrol`, `AvoidObstacle`, `Investigate`, `Follow`, `SearchLost`), monocular depth **Obstacle Shield**, PID controller, safety watchdogs, SQLite persistence, crash-safe `.mdat`/`.meta` recording, instant JPEG snapshots, external alerts, and WebSocket/REST API.
-2. **Python ML Inference Service (gRPC)** — GPU/CPU vision pipeline (monocular CV depth estimation via Depth Anything V2 Small, YOLO person detection, ByteTrack tracking, SCRFD face detection, ArcFace recognition, ArUco pose) communicating with Rust over low-latency local gRPC.
+2. **Python ML Inference Service (gRPC)** — GPU/CPU vision pipeline (metric monocular CV depth estimation via **YOLO26n-depth**, **YOLO26n** person detection, ByteTrack tracking, SCRFD face detection, ArcFace recognition, ArUco pose) communicating with Rust over low-latency local gRPC.
 3. **SolidJS Operator Console** — Reactive web dashboard for live video + synchronized person/face/depth overlays, `1×–4×` synced digital zoom/pan, manual/gamepad takeover with `Precise`/`Normal`/`Aggressive` feel profiles, capability-driven controls (including ground-only gyro calibration), quick snapshot/manual recording, patrol configuration, live PID tuning, face enrollment, and incident playback.
 
 ```mermaid
@@ -27,13 +27,13 @@ flowchart LR
     end
 
     subgraph Python["Python ML Orchestrator — server/ (gRPC over Linux UDS)"]
-        Backend["ModelBackend\n(Dev: Local CPU | Prod: OVMS KServe gRPC)"]
+        Backend["ModelBackend\n(Dev: Local CPU | Prod: OVMS KServe REST-JPEG / gRPC)"]
         Track["5-Sector Depth Clearance +\nByteTrack + Face Align +\nIdentity FSM + ArUco"]
         Gallery[("Local Face Embeddings\n& Photos")]
     end
 
-    subgraph OVMS["OpenVINO Model Server (Prod — KServe v2 gRPC :9000)"]
-        Models["OpenVINO IR Models\n(Depth Anything V2 · YOLO · SCRFD · ArcFace)"]
+    subgraph OVMS["OpenVINO Model Server (Prod — KServe v2 REST :8000 / gRPC :9000)"]
+        Models["OpenVINO IR Models\n(YOLO26n-depth · YOLO26n · SCRFD · ArcFace)"]
     end
 
     subgraph Frontend["SolidJS Operator Console — web/"]
@@ -46,7 +46,7 @@ flowchart LR
     RTSP --> Ingest
     Flight --> RC
     Ingest -- "gRPC AnalyzeFrame\n(JPEG + frame_id)" --> Backend
-    Backend <.. "Prod: KServe v2 gRPC" ..> Models
+    Backend <.. "Prod: KServe v2 REST-JPEG / gRPC" ..> Models
     Backend --> Track
     Track <--> Gallery
     Track -- "Tracks + Identities +\n5-Sector Depth Clearance" --> FSM
@@ -120,10 +120,10 @@ core/
 
 | Concern | Dev (`ML_BACKEND=local_cpu`) | Prod (`ML_BACKEND=ovms`) | Why |
 | :--- | :--- | :--- | :--- |
-| **Inference Engine** | Local CPU (`ultralytics` CPU + `onnxruntime` CPU) | **[OpenVINO Model Server](https://github.com/openvinotoolkit/model_server)** (`openvino/model_server:latest` or `latest-gpu` with `/dev/dri`) via KServe v2 gRPC (`tritonclient.grpc` on `:9000`) | Zero-setup CPU workflow during dev; C++ OpenVINO IR (FP16/INT8) execution with Intel CPU/iGPU/NPU acceleration in prod without changing `core/` or `web/`. |
+| **Inference Engine** | Local CPU (`ultralytics` CPU + `onnxruntime` CPU) | **[OpenVINO Model Server](https://github.com/openvinotoolkit/model_server)** (`openvino/model_server:2023.0-gpu` with `/dev/dri`) via **KServe v2 Binary JPEG REST (`:8000`)** or gRPC (`:9000`) | Zero-setup CPU workflow during dev; pinned to `2023.0-gpu` for Intel Gen9.5 UHD Graphics 600 compatibility; C++ OpenVINO IR v11 (`NHWC UINT8` fused `PrePostProcessor`, `FP16` weights, `FP32` output) in prod without changing `core/` or `web/`. |
 | **gRPC Frontend** | `grpcio` over Linux UDS (`/tmp/surveillance-ml.sock`) | Same `server/` UDS gRPC service acting as stateful tracker/depth-clearance/gallery orchestrator calling OVMS | Keeps 5-sector depth EMA/masking, ByteTrack, face alignment, Known-People NumPy gallery, and ArUco outside OVMS while offloading all CNN/ViT forward passes to OVMS. |
-| **Monocular Depth Estimation** | `onnxruntime` CPU **Depth Anything V2 Small** (`depth-anything-v2-small` / Metric Outdoor Small @ `252×252`–`308×308`; MiDaS v2.1 Small ultra-fast fallback) | Exported **OpenVINO IR** (`.xml`/`.bin`, FP16/INT8) served by OVMS | Provides GPS-free / LiDAR-free outdoor obstacle avoidance; runs per-frame (or strided at `10–15 Hz` on CPU dev) and extracts sky/ground-masked, temporally EMA-smoothed 5-sector near-quantile clearance estimates. |
-| **Person Detection** | `ultralytics` **YOLO26n** (`yolo26n`, `imgsz=416`/`320`, CPU ONNX) | Exported **OpenVINO IR** (`.xml`/`.bin`, FP16/INT8, NMS-free end-to-end) served by OVMS | Native NMS-free & DFL-free detection head (`classes=[0]`): single post-processing path, fast CPU inference, STAL small-object recall for distant outdoor people, and minimal INT8 quantization loss under Intel OVMS. |
+| **Monocular Depth Estimation** | `ultralytics` / `onnxruntime` CPU **YOLO26n-depth** (`yolo26n-depth`, metric meters @ `384×384` default or `320×320` fast; Depth Anything V2 Small Apache-2.0 fallback) | Exported **OpenVINO IR v11** (`.xml`/`.bin`, `NHWC UINT8` BGR in → `FP32` `(1,1,H,W)` out, `FP16` weights) served by OVMS (`~4.9 FPS` @ `384×384`, `~6.7 FPS` @ `320×320` on Intel UHD 600 GPU via `kserve-rest-jpeg`) | ~5× faster than Depth Anything V2 Small on Intel CPU/iGPU and outputs direct metric meters; extracts sky/ground-masked, temporally EMA-smoothed 5-sector near-quantile clearance estimates and per-person distances. |
+| **Person Detection** | `ultralytics` **YOLO26n** (`yolo26n`, `imgsz=320`/`416`, CPU ONNX) | Exported **OpenVINO IR v11** (`.xml`/`.bin`, `NHWC UINT8` BGR in → person-only `(1,5,2100)` `FP32` out, `FP16` weights) served by OVMS (`~20.7 FPS` on Intel UHD 600 GPU via `kserve-rest-jpeg`) | Fast `320×320` person detection (`class=0`) with strong small-target recall; avoids OVMS `2023.0` GPU `TopK` overhead while shrinking response payload `8.4×` (`41 KB`). |
 | **Multi-Object Tracking** | `supervision` (`sv.ByteTrack`) | Same (in `server/`) | Lightweight Kalman-filter association keeping `track_id` stable across occlusions. |
 | **Face Detection & Recognition** | `insightface` (`buffalo_sc` — **SCRFD** + **ArcFace**) on CPU `onnxruntime` | SCRFD & ArcFace exported to **OpenVINO IR** served by OVMS (5-point alignment + cosine match in `server/`) | Lightweight `buffalo_sc` (`w600k_mbf`) runs comfortably on CPU in dev and accelerates cleanly under OVMS in prod. |
 | **ArUco Marker Detection (Phase 10.1)** | `opencv-contrib-python` (`cv2.aruco`) | Same (in `server/`) | Built-in pose estimation (`estimatePoseSingleMarkers` / `solvePnP`) for drift-free outdoor visual-anchor waypoint patrol. |
@@ -199,7 +199,7 @@ message AnalyzeFrameResponse {
 }
 ```
 
-> **Backpressure rule:** Rust uses a **latest-frame-only slot** (capacity 1, overwrite-on-new) feeding the gRPC worker. If inference takes 50 ms while video arrives at 30 FPS (33 ms), stale frames are dropped before gRPC—preventing unbounded latency buildup. On CPU dev, `server/` can run YOLO + Depth Anything V2 in parallel or stride depth every 2nd frame while keeping depth freshness well under the `500 ms` Rust shield timeout.
+> **Backpressure rule:** Rust uses a **latest-frame-only slot** (capacity 1, overwrite-on-new) feeding the gRPC worker. If inference takes 50 ms while video arrives at 30 FPS (33 ms), stale frames are dropped before gRPC—preventing unbounded latency buildup. On CPU dev (or constrained Intel iGPUs), `server/` can run YOLO26n + YOLO26n-depth in parallel or stride depth every 2nd–3rd frame while keeping depth freshness well under the `500 ms` Rust shield timeout.
 
 ---
 
@@ -247,7 +247,7 @@ message AnalyzeFrameResponse {
 
 | Decision | Chosen Approach | Tradeoff Accepted |
 | :--- | :--- | :--- |
-| **Monocular CV Depth (Depth Anything V2 Small) + Rust Obstacle Shield** | Enables GPS-free / LiDAR-free outdoor obstacle avoidance using the existing 720p camera, with deterministic braking/steering in Rust (`core/`) and OVMS acceleration in prod. | Monocular depth has metric scale uncertainty and blind spots (rear/side, thin wires/branches, severe glare); mitigated via metric outdoor weights / visual anchors, near-quantile + EMA smoothing, conservative `BLOCKED` margins, forward-only yaw steering, and depth-stale hover fail-safe. |
+| **Monocular CV Depth (YOLO26n-depth) + Rust Obstacle Shield** | Enables GPS-free / LiDAR-free outdoor obstacle avoidance with direct metric meters (~5× faster than Depth Anything V2 Small on Intel CPU/iGPU), deterministic braking/steering in Rust (`core/`), and OpenVINO IR acceleration via OVMS in prod (`384×384` default / `320×320` fast). | Monocular depth has resolution-dependent metric scale shift and blind spots (rear/side, thin wires/branches, severe glare); mitigated via per-resolution scalar calibration / visual anchors, near-quantile + EMA smoothing, conservative `BLOCKED` margins, forward-only yaw steering, and depth-stale hover fail-safe. |
 | **Rust + Python gRPC split + OVMS prod backend** | Keeps flight safety deterministic in Rust (`core/`), enables fast zero-setup CPU dev in `server/`, and swaps to C++ OpenVINO Model Server (KServe v2 gRPC) in prod via `ML_BACKEND=ovms` with zero changes to `core/` or `web/`. | Adds one extra container/process (`ovms`) in production (supervised and health-checked in Phase 11). |
 | **Declarative Rust `PatrolStep` Engine vs. Python Sleep Threads** | Steps `360° Sweep`, `Sector Sentry`, and depth-guarded `Circle`/`Square` perimeter legs synchronously inside the 25 Hz Rust loop with monotonic `tokio::time::Instant` and 1-tick preemption. | Requires expressing patrol sequences as typed steps rather than arbitrary Python scripts, trading scripting flexibility for hard real-time determinism and safety. |
 | **SentryShot-style `retina` + `media-ffi` + `.mdat`/`.meta`** | Pure-Rust RTSP/TCP H.265 ingest, zero `ffmpeg` CLI subprocesses, zero recording CPU during flight (both auto-incident and manual `REC`), and crash-proof sample-indexed storage. | Requires maintaining a minimal `libavcodec`/`libswscale` FFI crate and on-the-fly fMP4 muxing (with `h264_vaapi`/`libx264` fallback for Linux browsers lacking HEVC playback). |
