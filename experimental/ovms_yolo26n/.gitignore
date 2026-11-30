@@ -1,0 +1,13 @@
+# Exported model artifacts (regenerate via export_model.py)
+models/yolo26n/
+*.pt
+*.onnx
+*.xml
+*.bin
+
+# Prototype outputs / test images
+outputs/
+*.jpg
+*.jpeg
+*.png
+!docs/*.jpg

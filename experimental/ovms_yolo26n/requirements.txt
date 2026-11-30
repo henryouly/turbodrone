@@ -1,0 +1,15 @@
+# Lightweight inference client dependencies
+numpy>=1.24.0
+opencv-python-headless>=4.8.0
+requests>=2.31.0
+
+# Optional: gRPC client for OVMS port 9000 (KServe v2 gRPC)
+# tritonclient[grpc]>=2.40.0
+
+# Model export dependencies (only needed once to export yolo26n.pt -> IR/ONNX)
+ultralytics>=8.4.0
+openvino>=2024.0.0
+onnx>=1.15.0
+
+# Testing
+pytest>=8.0.0

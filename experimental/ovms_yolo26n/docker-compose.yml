@@ -1,0 +1,30 @@
+networks:
+  edgex-network:
+    driver: bridge
+
+services:
+  openvino:
+    image: ${OVMS_IMAGE:-openvino/model_server:2023.0-gpu}
+    container_name: openvino
+    restart: always
+    user: '${UID:-1000}:${GID:-1000}'
+    networks:
+      edgex-network: {}
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - ${RENDER_GID:-104}
+    ports:
+      - '9000:9000'
+      - '8000:8000'
+    command:
+      - '--config_path'
+      - '${OVMS_CONFIG_PATH:-/models/config.json}'
+      - '--port'
+      - '9000'
+      - '--rest_port'
+      - '8000'
+      - '--log_level'
+      - 'INFO'
+    volumes:
+      - ./models:/models

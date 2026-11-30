@@ -1,0 +1,11 @@
+# Runtime / inference client dependencies
+numpy>=1.24.0
+opencv-python-headless>=4.8.0
+requests>=2.31.0
+
+# Model export dependencies (only needed once for export_models.py)
+ultralytics>=8.4.0
+onnx>=1.15.0
+
+# Testing
+pytest>=8.0.0
