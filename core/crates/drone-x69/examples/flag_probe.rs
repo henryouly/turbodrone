@@ -25,11 +25,19 @@ async fn main() {
         .find(|a| !a.starts_with("--"))
         .map_or("idle", String::as_str);
 
-    let mut transport = X69LgTransport::new(X69TransportConfig::default());
+    let use_lewei = args.iter().any(|a| a == "--lewei" || a == "--raw");
+    let config = if use_lewei {
+        X69TransportConfig::lewei_default()
+    } else {
+        X69TransportConfig::default()
+    };
+    let target_addr = config.target_addr;
+    let mut transport = X69LgTransport::new(config);
     transport.connect().await.expect("bind UDP socket");
     println!(
-        "Connected to {} — sending '{action}' for 1.5s...",
-        X69TransportConfig::default().target_addr
+        "Connected ({}) to {} — sending '{action}' for 1.5s...",
+        transport.name(),
+        target_addr
     );
 
     let cmd = match action {
@@ -51,6 +59,13 @@ async fn main() {
         "land" => FlightCommand {
             flags: ControlFlags {
                 land: true,
+                ..ControlFlags::default()
+            },
+            ..FlightCommand::neutral()
+        },
+        "calibrate" => FlightCommand {
+            flags: ControlFlags {
+                calibrate: true,
                 ..ControlFlags::default()
             },
             ..FlightCommand::neutral()

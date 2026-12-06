@@ -5,12 +5,34 @@
 use drone_core::{CameraTiltState, ControlFlags, FlightCommand, SpeedTier};
 use serde::{Deserialize, Serialize};
 
-/// Default Loiley X69 drone IP address (`172.16.11.1`).
+/// Default Loiley X69 (`x69_lg`) drone IP address (`172.16.11.1`).
 pub const DEFAULT_DRONE_IP: &str = "172.16.11.1";
-/// Default Loiley X69 UDP RC control port (`23458`).
+/// Default Loiley X69 (`x69_lg`) UDP RC control port (`23458`).
 pub const DEFAULT_CONTROL_PORT: u16 = 23458;
-/// Default Loiley X69 720p HEVC RTSP stream URL.
+/// Default Loiley X69 (`x69_lg`) 720p HEVC RTSP stream URL.
 pub const DEFAULT_RTSP_URL: &str = "rtsp://172.16.11.1/live/ch00_1";
+
+/// Default Lewei-variant Loiley X69 (`X69DRONE_xxxxxx`, app `X DRONE`) drone IP (`192.168.0.1`).
+pub const DEFAULT_LEWEI_DRONE_IP: &str = "192.168.0.1";
+/// Default Lewei-variant Loiley X69 UDP RC control port (`50000`).
+pub const DEFAULT_LEWEI_CONTROL_PORT: u16 = 50000;
+/// Default Lewei-variant Loiley X69 TCP video stream port (`7060`).
+pub const DEFAULT_LEWEI_VIDEO_PORT: u16 = 7060;
+/// Default Lewei-variant Loiley X69 TCP camera command port (`8060`).
+pub const DEFAULT_LEWEI_CMD_PORT: u16 = 8060;
+
+/// UDP wire framing for Loiley X69 RC control packets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum X69WireFormat {
+    /// Native `libnative_socket.so` 28-byte wrapper (`ca 47 d5 00 <len> <20B payload>`)
+    /// plus 1 Hz `D1` keepalive (`172.16.11.1:23458`).
+    #[default]
+    Wrapped28,
+    /// Raw unwrapped 20-byte `66 14 ... 99` optical-flow payload sent directly over UDP
+    /// (`192.168.0.1:50000`, Lewei `X69DRONE_xxxxxx` / `X DRONE` hardware revision).
+    Raw20,
+}
 
 /// 20-byte RC payload framing constants.
 pub const START_MARKER: u8 = 0x66;
@@ -158,6 +180,27 @@ pub fn wrap_control_payload(payload: &[u8; 20]) -> [u8; 28] {
 pub fn build_control_packet(command: &FlightCommand, flags_cfg: X69FlagConfig) -> [u8; 28] {
     let payload = build_control_payload(command, flags_cfg);
     wrap_control_payload(&payload)
+}
+
+/// Encodes a [`FlightCommand`] into a stack buffer for the requested [`X69WireFormat`],
+/// returning the populated byte slice (`28` bytes for `Wrapped28`, `20` bytes for `Raw20`).
+pub fn encode_wire_packet<'a>(
+    command: &FlightCommand,
+    flags_cfg: X69FlagConfig,
+    wire_format: X69WireFormat,
+    buf: &'a mut [u8; 28],
+) -> &'a [u8] {
+    match wire_format {
+        X69WireFormat::Wrapped28 => {
+            *buf = build_control_packet(command, flags_cfg);
+            &buf[..28]
+        }
+        X69WireFormat::Raw20 => {
+            let payload = build_control_payload(command, flags_cfg);
+            buf[..20].copy_from_slice(&payload);
+            &buf[..20]
+        }
+    }
 }
 
 fn build_primary_flags(flags: ControlFlags, flip: bool, cfg: X69FlagConfig) -> u8 {
@@ -321,5 +364,28 @@ mod tests {
         let wire = build_control_packet(&cmd, X69FlagConfig::default());
         assert_eq!(&wire[10..14], &[128, 128, 128, 128]);
         assert_eq!(wire[14], 0x02);
+    }
+
+    #[test]
+    fn raw20_wire_format_emits_unwrapped_20_byte_lewei_packet() {
+        let cmd = FlightCommand {
+            camera_tilt: CameraTiltState::Down,
+            flags: ControlFlags {
+                calibrate: true,
+                ..ControlFlags::default()
+            },
+            ..FlightCommand::neutral()
+        };
+        let mut buf = [0_u8; 28];
+        let wire = encode_wire_packet(&cmd, X69FlagConfig::default(), X69WireFormat::Raw20, &mut buf);
+
+        assert_eq!(wire.len(), 20);
+        assert_eq!(wire[0], 0x66);
+        assert_eq!(wire[1], 0x14);
+        assert_eq!(&wire[2..6], &[128, 128, 128, 128]);
+        assert_eq!(wire[6], 0x04); // hardware-verified gyro calibrate
+        assert_eq!(wire[7], 0x10); // hardware-verified camera tilt down
+        assert_eq!(wire[18], 0x04 ^ 0x10);
+        assert_eq!(wire[19], 0x99);
     }
 }

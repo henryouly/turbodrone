@@ -13,19 +13,24 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
-use crate::protocol::{D1_KEEPALIVE, DEFAULT_CONTROL_PORT, X69FlagConfig, build_control_packet};
+use crate::protocol::{
+    D1_KEEPALIVE, DEFAULT_CONTROL_PORT, DEFAULT_LEWEI_CONTROL_PORT, X69FlagConfig, X69WireFormat,
+    encode_wire_packet,
+};
 
 /// Configuration for [`X69LgTransport`].
 #[derive(Debug, Clone)]
 pub struct X69TransportConfig {
-    /// Drone UDP endpoint (default `172.16.11.1:23458`; override to `127.0.0.1:<port>` for tests).
+    /// Drone UDP endpoint (`172.16.11.1:23458` for `Wrapped28`, `192.168.0.1:50000` for `Raw20`).
     pub target_addr: SocketAddr,
     /// Local UDP bind address (default `0.0.0.0:0`).
     pub bind_addr: SocketAddr,
     /// RC transmit interval (default `40 ms` = `25 Hz`).
     pub rc_interval: Duration,
-    /// `D1` keepalive interval (default `1000 ms` = `1 Hz`).
+    /// `D1` keepalive interval (default `1000 ms` = `1 Hz`; unused for `X69WireFormat::Raw20`).
     pub keepalive_interval: Duration,
+    /// UDP wire framing (`Wrapped28` for `x69_lg`, `Raw20` for Lewei `x69_lewei`).
+    pub wire_format: X69WireFormat,
     /// Configurable primary/secondary flag bitmasks.
     pub flags: X69FlagConfig,
 }
@@ -40,7 +45,22 @@ impl Default for X69TransportConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             rc_interval: Duration::from_millis(40),
             keepalive_interval: Duration::from_secs(1),
+            wire_format: X69WireFormat::Wrapped28,
             flags: X69FlagConfig::default(),
+        }
+    }
+}
+
+impl X69TransportConfig {
+    /// Default configuration for Lewei-based Loiley X69 drones (`192.168.0.1:50000`, raw 20-byte RC).
+    pub fn lewei_default() -> Self {
+        Self {
+            target_addr: SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
+                DEFAULT_LEWEI_CONTROL_PORT,
+            ),
+            wire_format: X69WireFormat::Raw20,
+            ..Self::default()
         }
     }
 }
@@ -72,7 +92,10 @@ impl X69LgTransport {
 #[async_trait]
 impl FlightTransport for X69LgTransport {
     fn name(&self) -> &'static str {
-        "x69_lg"
+        match self.config.wire_format {
+            X69WireFormat::Wrapped28 => "x69_lg",
+            X69WireFormat::Raw20 => "x69_lewei",
+        }
     }
 
     async fn connect(&mut self) -> Result<(), TransportError> {
@@ -88,11 +111,13 @@ impl FlightTransport for X69LgTransport {
         let rc_target = self.config.target_addr;
         let rc_cmd = Arc::clone(&self.latest_cmd);
         let rc_flags = self.config.flags;
+        let rc_wire_format = self.config.wire_format;
         let rc_period = self.config.rc_interval.max(Duration::from_millis(1));
         let mut rc_shutdown = shutdown_rx.clone();
         let rc_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(rc_period);
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut wire_buf = [0_u8; 28];
             loop {
                 tokio::select! {
                     changed = rc_shutdown.changed() => {
@@ -108,8 +133,8 @@ impl FlightTransport for X69LgTransport {
                             guard.flags = ControlFlags::default();
                             snapshot
                         };
-                        let packet = build_control_packet(&cmd, rc_flags);
-                        if let Err(err) = rc_sock.send_to(&packet, rc_target).await {
+                        let packet = encode_wire_packet(&cmd, rc_flags, rc_wire_format, &mut wire_buf);
+                        if let Err(err) = rc_sock.send_to(packet, rc_target).await {
                             warn!("x69 RC UDP send failed: {err}");
                         }
                     }
@@ -117,38 +142,43 @@ impl FlightTransport for X69LgTransport {
             }
         });
 
-        // 2. 1 Hz D1 keepalive task.
-        let ka_sock = Arc::clone(&socket);
-        let ka_target = self.config.target_addr;
-        let ka_period = self
-            .config
-            .keepalive_interval
-            .max(Duration::from_millis(50));
-        let mut ka_shutdown = shutdown_rx;
-        let ka_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(ka_period);
-            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    changed = ka_shutdown.changed() => {
-                        if changed.is_err() || *ka_shutdown.borrow() {
-                            break;
+        let mut tasks = vec![rc_task];
+
+        // 2. 1 Hz D1 keepalive task (only used by native-socket Wrapped28 firmware).
+        if self.config.wire_format == X69WireFormat::Wrapped28 {
+            let ka_sock = Arc::clone(&socket);
+            let ka_target = self.config.target_addr;
+            let ka_period = self
+                .config
+                .keepalive_interval
+                .max(Duration::from_millis(50));
+            let mut ka_shutdown = shutdown_rx;
+            let ka_task = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(ka_period);
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        changed = ka_shutdown.changed() => {
+                            if changed.is_err() || *ka_shutdown.borrow() {
+                                break;
+                            }
                         }
-                    }
-                    _ = interval.tick() => {
-                        if let Err(err) = ka_sock.send_to(&D1_KEEPALIVE, ka_target).await {
-                            warn!("x69 D1 keepalive UDP send failed: {err}");
-                        } else {
-                            debug!("sent x69 D1 keepalive to {ka_target}");
+                        _ = interval.tick() => {
+                            if let Err(err) = ka_sock.send_to(&D1_KEEPALIVE, ka_target).await {
+                                warn!("x69 D1 keepalive UDP send failed: {err}");
+                            } else {
+                                debug!("sent x69 D1 keepalive to {ka_target}");
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+            tasks.push(ka_task);
+        }
 
         self.socket = Some(socket);
         self.shutdown_tx = Some(shutdown_tx);
-        self.tasks = vec![rc_task, ka_task];
+        self.tasks = tasks;
         self.connected.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -182,8 +212,14 @@ impl FlightTransport for X69LgTransport {
         if command.flags.emergency_stop
             && let Some(sock) = &self.socket
         {
-            let packet = build_control_packet(command, self.config.flags);
-            sock.send_to(&packet, self.config.target_addr).await?;
+            let mut wire_buf = [0_u8; 28];
+            let packet = encode_wire_packet(
+                command,
+                self.config.flags,
+                self.config.wire_format,
+                &mut wire_buf,
+            );
+            sock.send_to(packet, self.config.target_addr).await?;
         }
 
         Ok(())

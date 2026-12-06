@@ -22,7 +22,7 @@ use drone_sim::{
     Mp4VideoConfig, Mp4VideoSource, SimPhysicsConfig, SimulatorTransport, SyntheticVideoSource,
     WebcamVideoConfig, WebcamVideoSource,
 };
-use drone_x69::{X69LgTransport, X69TransportConfig};
+use drone_x69::{X69LgTransport, X69TransportConfig, X69WireFormat};
 use futures_util::{SinkExt, StreamExt};
 use media::{HevcVideoSource, RtspIngestConfig};
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,7 @@ pub enum DroneBackendConfig {
         control_addr: SocketAddr,
         rtsp_url: String,
         prefer_vaapi: bool,
+        wire_format: X69WireFormat,
     },
 }
 
@@ -323,7 +324,7 @@ impl ActiveTransport {
     fn drone_type(&self) -> &'static str {
         match self {
             Self::Sim(_) => "sim",
-            Self::X69Lg { .. } => "x69_lg",
+            Self::X69Lg { transport, .. } => transport.name(),
         }
     }
 
@@ -451,7 +452,7 @@ impl AppState {
                 TelemetryPayload {
                     frame_id: vm.frame_id,
                     timestamp_ms: now_epoch_ms(),
-                    drone_type: "x69_lg".to_string(),
+                    drone_type: transport.name().to_string(),
                     connected: transport.is_connected(),
                     airborne: st.airborne,
                     emergency_stopped: st.emergency_stopped || safety.estop_locked,
@@ -966,9 +967,14 @@ pub async fn spawn_server(config: ServerConfig) -> Result<ServerHandle, std::io:
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             ActiveTransport::Sim(sim)
         }
-        DroneBackendConfig::X69Lg { control_addr, .. } => {
+        DroneBackendConfig::X69Lg {
+            control_addr,
+            wire_format,
+            ..
+        } => {
             let mut x69 = X69LgTransport::new(X69TransportConfig {
                 target_addr: *control_addr,
+                wire_format: *wire_format,
                 ..X69TransportConfig::default()
             });
             x69.connect()

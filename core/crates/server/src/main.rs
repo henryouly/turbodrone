@@ -5,7 +5,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use drone_core::SafetyConfig;
-use drone_x69::{DEFAULT_CONTROL_PORT, DEFAULT_DRONE_IP, DEFAULT_RTSP_URL};
+use drone_x69::{
+    DEFAULT_CONTROL_PORT, DEFAULT_DRONE_IP, DEFAULT_LEWEI_CONTROL_PORT, DEFAULT_LEWEI_DRONE_IP,
+    DEFAULT_RTSP_URL, X69WireFormat,
+};
 use server::{DroneBackendConfig, ServerConfig, SimVideoMode, spawn_server};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -71,21 +74,38 @@ async fn main() {
             };
             DroneBackendConfig::Sim { video_mode }
         }
-        "x69_lg" => {
+        "x69_lg" | "x69_lewei" => {
+            let is_lewei = drone_type == "x69_lewei";
+            let default_ip = if is_lewei {
+                DEFAULT_LEWEI_DRONE_IP
+            } else {
+                DEFAULT_DRONE_IP
+            };
+            let default_port = if is_lewei {
+                DEFAULT_LEWEI_CONTROL_PORT
+            } else {
+                DEFAULT_CONTROL_PORT
+            };
             let drone_ip: IpAddr = env::var("X69_DRONE_IP")
-                .unwrap_or_else(|_| DEFAULT_DRONE_IP.to_string())
+                .unwrap_or_else(|_| default_ip.to_string())
                 .parse()
                 .expect("invalid X69_DRONE_IP");
             let control_port: u16 = env::var("X69_CONTROL_PORT")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(DEFAULT_CONTROL_PORT);
+                .unwrap_or(default_port);
             if !drone_ip.is_loopback() && env::var("ALLOW_HARDWARE_X69").as_deref() != Ok("1") {
                 eprintln!(
-                    "REFUSED: DRONE_TYPE=x69_lg targeting non-loopback {drone_ip}:{control_port} requires ALLOW_HARDWARE_X69=1"
+                    "REFUSED: DRONE_TYPE={drone_type} targeting non-loopback {drone_ip}:{control_port} requires ALLOW_HARDWARE_X69=1"
                 );
                 std::process::exit(2);
             }
+            let wire_format = match env::var("X69_WIRE_FORMAT").as_deref() {
+                Ok("raw20") => X69WireFormat::Raw20,
+                Ok("wrapped28") => X69WireFormat::Wrapped28,
+                _ if is_lewei => X69WireFormat::Raw20,
+                _ => X69WireFormat::Wrapped28,
+            };
             let rtsp_url =
                 env::var("X69_RTSP_URL").unwrap_or_else(|_| DEFAULT_RTSP_URL.to_string());
             let prefer_vaapi = env::var("MEDIA_VAAPI").as_deref() != Ok("0");
@@ -93,10 +113,11 @@ async fn main() {
                 control_addr: SocketAddr::new(drone_ip, control_port),
                 rtsp_url,
                 prefer_vaapi,
+                wire_format,
             }
         }
         other => {
-            eprintln!("unsupported DRONE_TYPE='{other}' (expected 'sim' or 'x69_lg')");
+            eprintln!("unsupported DRONE_TYPE='{other}' (expected 'sim', 'x69_lg', or 'x69_lewei')");
             std::process::exit(2);
         }
     };
