@@ -73,17 +73,19 @@ cargo run --manifest-path core/Cargo.toml -p drone-x69 --example flag_probe -- -
 ## Running the Core Server
 
 ```bash
-# Lewei X69 (defaults to 192.168.0.1:50000, X69_WIRE_FORMAT=raw20)
+# Lewei X69 (pure-Rust TCP 7060 H.264 video + UDP 50000 Raw20 RC on 192.168.0.1)
 DRONE_TYPE=x69_lewei ALLOW_HARDWARE_X69=1 cargo run --manifest-path core/Cargo.toml -p server
 
-# LG X69 (defaults to 172.16.11.1:23458, X69_WIRE_FORMAT=wrapped28)
+# LG X69 (RTSP HEVC video + UDP 23458 Wrapped28 RC on 172.16.11.1)
 DRONE_TYPE=x69_lg ALLOW_HARDWARE_X69=1 cargo run --manifest-path core/Cargo.toml -p server
 ```
 
 Optional overrides:
 - `X69_DRONE_IP`: override drone IP (e.g. `127.0.0.1` for loopback testing)
 - `X69_CONTROL_PORT`: override UDP RC port
-- `X69_WIRE_FORMAT`: `raw20` or `wrapped28`
+- `X69_LEWEI_VIDEO_PORT`: override Lewei TCP video port (default `7060`)
+- `LEWEI_DEOBFUSCATE`: set to `0` to disable `lewei_cmd` frame byte unmunging (default `1`)
+- `X69_WIRE_FORMAT`: `raw20` or `wrapped28` (for `x69_lg`)
 
 ## Quick Camera Test for Lewei X69 (TCP `7060` / `8060`)
 

@@ -32,10 +32,12 @@ static enum AVPixelFormat get_vaapi_format(AVCodecContext *ctx, const enum AVPix
     return pix_fmts[0];
 }
 
-HevcDecoderHandle *hevc_decoder_create(int prefer_vaapi, int *out_using_vaapi) {
+HevcDecoderHandle *video_decoder_create(int codec_id, int prefer_vaapi, int *out_using_vaapi) {
     av_log_set_level(AV_LOG_ERROR);
 
-    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    enum AVCodecID av_codec_id =
+        (codec_id == MEDIA_FFI_CODEC_H264) ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC;
+    const AVCodec *codec = avcodec_find_decoder(av_codec_id);
     if (!codec) {
         return NULL;
     }
@@ -92,6 +94,10 @@ HevcDecoderHandle *hevc_decoder_create(int prefer_vaapi, int *out_using_vaapi) {
         *out_using_vaapi = h->using_vaapi;
     }
     return h;
+}
+
+HevcDecoderHandle *hevc_decoder_create(int prefer_vaapi, int *out_using_vaapi) {
+    return video_decoder_create(MEDIA_FFI_CODEC_HEVC, prefer_vaapi, out_using_vaapi);
 }
 
 void hevc_decoder_destroy(HevcDecoderHandle *h) {

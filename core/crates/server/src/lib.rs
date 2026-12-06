@@ -24,7 +24,9 @@ use drone_sim::{
 };
 use drone_x69::{X69LgTransport, X69TransportConfig, X69WireFormat};
 use futures_util::{SinkExt, StreamExt};
-use media::{HevcVideoSource, RtspIngestConfig};
+use media::{
+    HevcVideoSource, LeweiH264VideoSource, LeweiIngestConfig, RtspIngestConfig,
+};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, broadcast, watch};
@@ -66,7 +68,7 @@ pub enum SimVideoMode {
     },
 }
 
-/// Active drone backend (`sim` or physical/emulated `x69_lg`).
+/// Active drone backend (`sim`, physical/emulated `x69_lg`, or Lewei `x69_lewei`).
 #[derive(Debug, Clone)]
 pub enum DroneBackendConfig {
     Sim {
@@ -77,6 +79,12 @@ pub enum DroneBackendConfig {
         rtsp_url: String,
         prefer_vaapi: bool,
         wire_format: X69WireFormat,
+    },
+    X69Lewei {
+        control_addr: SocketAddr,
+        video_addr: SocketAddr,
+        deobfuscate: bool,
+        prefer_vaapi: bool,
     },
 }
 
@@ -813,6 +821,16 @@ fn build_video_source(backend: &DroneBackendConfig) -> Box<dyn VideoSource> {
             RtspIngestConfig::new(rtsp_url.clone()),
             *prefer_vaapi,
         )),
+        DroneBackendConfig::X69Lewei {
+            video_addr,
+            deobfuscate,
+            prefer_vaapi,
+            ..
+        } => {
+            let mut cfg = LeweiIngestConfig::new(*video_addr);
+            cfg.deobfuscate = *deobfuscate;
+            Box::new(LeweiH264VideoSource::new(cfg, *prefer_vaapi))
+        }
     }
 }
 
@@ -976,6 +994,19 @@ pub async fn spawn_server(config: ServerConfig) -> Result<ServerHandle, std::io:
                 target_addr: *control_addr,
                 wire_format: *wire_format,
                 ..X69TransportConfig::default()
+            });
+            x69.connect()
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            ActiveTransport::X69Lg {
+                transport: x69,
+                shadow: Mutex::new(HardwareShadowState::default()),
+            }
+        }
+        DroneBackendConfig::X69Lewei { control_addr, .. } => {
+            let mut x69 = X69LgTransport::new(X69TransportConfig {
+                target_addr: *control_addr,
+                ..X69TransportConfig::lewei_default()
             });
             x69.connect()
                 .await

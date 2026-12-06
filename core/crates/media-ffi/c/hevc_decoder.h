@@ -6,6 +6,11 @@
 
 typedef struct HevcDecoderHandle HevcDecoderHandle;
 
+/* Codec IDs accepted by video_decoder_create. */
+#define MEDIA_FFI_CODEC_HEVC 0
+#define MEDIA_FFI_CODEC_H264 1
+
+HevcDecoderHandle *video_decoder_create(int codec_id, int prefer_vaapi, int *out_using_vaapi);
 HevcDecoderHandle *hevc_decoder_create(int prefer_vaapi, int *out_using_vaapi);
 void hevc_decoder_destroy(HevcDecoderHandle *h);
 
